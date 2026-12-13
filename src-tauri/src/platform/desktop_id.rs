@@ -101,14 +101,8 @@ pub fn parse_desktop_id(s: &str) -> Result<[u8; 16], DesktopIdError> {
 /// chunk is ignored rather than treated as an error, since a truncated read
 /// should degrade to "the desktops we could read" rather than failing outright.
 pub fn parse_desktop_id_list(bytes: &[u8]) -> Vec<DesktopId> {
-    bytes
-        .chunks_exact(16)
-        .map(|chunk| {
-            let mut guid = [0u8; 16];
-            guid.copy_from_slice(chunk);
-            format_desktop_id(&guid)
-        })
-        .collect()
+    let (guids, _partial) = bytes.as_chunks::<16>();
+    guids.iter().map(format_desktop_id).collect()
 }
 
 #[cfg(test)]

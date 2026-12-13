@@ -246,10 +246,8 @@ fn get_desktop_name(guid_str: &str) -> Result<String, String> {
         result.ok().map_err(|e| format!("Failed to read Name: {e}"))?;
 
         // Convert wide string bytes to String (UTF-16LE, null-terminated)
-        let wide: Vec<u16> = buf
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
+        let (pairs, _partial) = buf.as_chunks::<2>();
+        let wide: Vec<u16> = pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
         let name = String::from_utf16_lossy(&wide)
             .trim_end_matches('\0')
             .to_string();

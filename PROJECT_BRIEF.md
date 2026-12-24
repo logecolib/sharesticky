@@ -154,6 +154,17 @@ npm run tauri:build    # release build
 > BuildTools MSVC path. If the MSVC version on this machine differs from
 > `14.44.35207`, update the path in `package.json`.
 
+To test sharing on a second machine, build a portable folder (release exes +
+launcher) and copy it over:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\make-portable.ps1             # build + refresh
+powershell -ExecutionPolicy Bypass -File scripts\make-portable.ps1 -SkipBuild  # refresh only
+```
+
+It writes to `ShareSticky-portable` next to the repo (outside git); pass
+`-Destination` to put it elsewhere.
+
 ## Suggested next tasks
 
 1. **Start Phase 3** — implement `yrs_manager` (CRDT docs persisted to the

@@ -43,8 +43,10 @@ enum SideEvent {
 pub struct IrohSidecarTransport {
     stdin: Mutex<ChildStdin>,
     my_id: String,
-    /// Kept alive for the transport's lifetime; dropping it kills the sidecar.
-    _child: Child,
+    /// The sidecar process, killed when the transport is dropped. It also exits
+    /// on its own when its stdin closes, which covers the app exiting without
+    /// running destructors.
+    child: Child,
 }
 
 impl IrohSidecarTransport {
@@ -101,13 +103,21 @@ impl IrohSidecarTransport {
         Ok(Self {
             stdin: Mutex::new(stdin),
             my_id,
-            _child: child,
+            child,
         })
     }
 
     fn send_command(&self, cmd: &SideCommand) -> Result<(), TransportError> {
         let mut stdin = self.stdin.lock().unwrap();
         write_line(&mut stdin, cmd)
+    }
+}
+
+impl Drop for IrohSidecarTransport {
+    fn drop(&mut self) {
+        // `Child` does not kill its process on drop, so do it here.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

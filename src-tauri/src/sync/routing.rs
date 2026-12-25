@@ -244,6 +244,13 @@ mod tests {
     }
 
     #[test]
+    fn the_router_reports_its_transports_endpoint_id() {
+        let net = FakeNetwork::default();
+        let a = Device::on(&net, "A");
+        assert_eq!(a.router.endpoint_id(), "A");
+    }
+
+    #[test]
     fn join_admits_the_sharer_and_dials_it() {
         let net = FakeNetwork::default();
         let b = Device::on(&net, "B");
@@ -318,5 +325,100 @@ mod tests {
         a.router.send("X", b"edit-X");
 
         assert_eq!(b.delivered_notes(), vec!["X"]);
+    }
+
+    // --- Probe: the same isolation over real iroh sidecars ----------------
+
+    /// Diagnostic, not part of the normal suite: needs the debug sidecar built
+    /// (`cargo build --manifest-path net-sidecar/Cargo.toml`) and internet
+    /// access for iroh's relays. Run with
+    /// `cargo test --lib real_sidecars -- --ignored --nocapture`.
+    mod real_sidecars {
+        use super::*;
+        use crate::platform::iroh_sidecar::IrohSidecarTransport;
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant};
+
+        /// The sidecar next to the test binary's target dir, or `SHARESTICKY_SIDECAR`.
+        fn sidecar_exe() -> PathBuf {
+            if let Ok(p) = std::env::var("SHARESTICKY_SIDECAR") {
+                return PathBuf::from(p);
+            }
+            // target/debug/deps/<test>.exe -> target/debug/sharesticky-net.exe
+            let exe = std::env::current_exe().unwrap();
+            exe.parent().unwrap().parent().unwrap().join("sharesticky-net.exe")
+        }
+
+        struct RealDevice {
+            router: Router,
+            id: PeerId,
+            delivered: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+            shared: Arc<Mutex<HashSet<String>>>,
+        }
+
+        impl RealDevice {
+            fn spawn() -> Self {
+                let membership = Arc::new(Mutex::new(Membership::default()));
+                let delivered = Arc::new(Mutex::new(Vec::new()));
+                let shared = Arc::new(Mutex::new(HashSet::new()));
+                let (sink_m, sink_d, sink_s) = (membership.clone(), delivered.clone(), shared.clone());
+                let sink: InboundSink = Arc::new(move |(from, bytes)| {
+                    let is_shared = |n: &str| sink_s.lock().unwrap().contains(n);
+                    if let Ok(frame) = route_inbound(&sink_m, &from, &bytes, is_shared) {
+                        sink_d.lock().unwrap().push(frame);
+                    }
+                });
+                let seed: [u8; 32] = rand::random();
+                let transport = IrohSidecarTransport::spawn(&sidecar_exe(), &seed, sink)
+                    .expect("sidecar should start - is it built, and is the machine online?");
+                let id = PeerId(transport.endpoint_id());
+                Self {
+                    router: Router::new(Arc::new(transport), membership),
+                    id,
+                    delivered,
+                    shared,
+                }
+            }
+
+            fn has(&self, note: &str, payload: &[u8]) -> bool {
+                self.delivered.lock().unwrap().iter().any(|(n, p)| n == note && p == payload)
+            }
+
+            fn delivered_notes(&self) -> HashSet<String> {
+                self.delivered.lock().unwrap().iter().map(|(n, _)| n.clone()).collect()
+            }
+        }
+
+        #[test]
+        #[ignore = "spawns real iroh sidecars and needs internet"]
+        fn real_sidecars_keep_each_note_to_its_own_members() {
+            let a = RealDevice::spawn();
+            let b = RealDevice::spawn();
+            let c = RealDevice::spawn();
+            a.shared.lock().unwrap().extend(["X".to_string(), "Y".to_string()]);
+            b.router.join(a.id.clone(), "X").unwrap();
+            c.router.join(a.id.clone(), "Y").unwrap();
+
+            // Dialing is asynchronous: keep announcing and editing until both
+            // edits have landed, the way the sync handshake re-announces.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !(b.has("X", b"edit-X") && c.has("Y", b"edit-Y")) {
+                assert!(Instant::now() < deadline, "edits did not arrive within 60s");
+                b.router.send("X", b"step1-from-B");
+                c.router.send("Y", b"step1-from-C");
+                // C also tries to write into X, which it was never given.
+                c.router.send("X", b"forged-X");
+                a.router.send("X", b"edit-X");
+                a.router.send("Y", b"edit-Y");
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            // Give any stray frame time to arrive before checking for absence.
+            std::thread::sleep(Duration::from_secs(3));
+
+            println!("A got {:?}, B got {:?}, C got {:?}", a.delivered_notes(), b.delivered_notes(), c.delivered_notes());
+            assert_eq!(b.delivered_notes(), HashSet::from(["X".to_string()]));
+            assert_eq!(c.delivered_notes(), HashSet::from(["Y".to_string()]));
+            assert!(!a.has("X", b"forged-X"), "C's forged frame for X reached A");
+        }
     }
 }

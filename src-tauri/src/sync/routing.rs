@@ -121,6 +121,9 @@ mod tests {
     use crate::platform::transport::fake::{FakeNetwork, FakeTransport};
     use crate::platform::transport::InboundSink;
 
+    /// What reached "the webview" on a test device: (note id, sync payload).
+    type Delivered = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
     fn peer(id: &str) -> PeerId {
         PeerId(id.to_string())
     }
@@ -205,7 +208,7 @@ mod tests {
         router: Router,
         transport: Arc<FakeTransport>,
         membership: Arc<Mutex<Membership>>,
-        delivered: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+        delivered: Delivered,
         shared: Arc<Mutex<HashSet<String>>>,
     }
 
@@ -352,7 +355,7 @@ mod tests {
         struct RealDevice {
             router: Router,
             id: PeerId,
-            delivered: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+            delivered: Delivered,
             shared: Arc<Mutex<HashSet<String>>>,
         }
 

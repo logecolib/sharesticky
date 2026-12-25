@@ -78,12 +78,15 @@ export async function sharingEndpointId(): Promise<string> {
   return invoke<string>("sharing_endpoint_id");
 }
 
-/** Start connecting to a peer and remember it as a sync target. */
-export async function sharingDial(peerId: string): Promise<void> {
-  return invoke("sharing_dial", { peerId });
+/**
+ * Join a shared note from a share code: let the sharer sync this note with us,
+ * then connect to it. The peer is admitted to this note only.
+ */
+export async function sharingJoin(peerId: string, noteId: string): Promise<void> {
+  return invoke("sharing_join", { peerId, noteId });
 }
 
-/** Fan a note's Yjs sync frame out to every connected peer. */
+/** Send a note's Yjs sync frame to the peers that share that note. */
 export async function sendSyncFrame(noteId: string, frame: Uint8Array): Promise<void> {
   return invoke("send_sync_frame", { noteId, frame: Array.from(frame) });
 }

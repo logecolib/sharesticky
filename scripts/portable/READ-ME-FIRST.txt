@@ -1,0 +1,39 @@
+ShareSticky - portable test build
+=================================
+
+(Built by scripts/make-portable.ps1 in the ShareSticky repo.)
+
+This folder is self-contained. Copy the WHOLE folder into the Windows 11 VM
+(Enhanced Session: just copy-paste or drag-drop it onto the VM desktop), then:
+
+  1. Double-click  run.bat
+     - A console window opens and shows the log live (also saved to
+       sharesticky.log in this folder).
+     - The ShareSticky manager window appears.
+     - In the console, confirm you see:  "Sharing ready; endpoint id ...."
+       (If it says "Sharing disabled", the VM likely has no internet - fix that
+        and rerun. iroh needs internet to connect peers.)
+
+  2. Requirements on the VM:
+     - Internet access (if the VM can browse the web, you are set).
+     - WebView2 runtime - built into Windows 11, nothing to install.
+
+TESTING SHARING (host <-> VM)
+-----------------------------
+  A. On ONE machine: create a note, type something, click the link button.
+     A share code appears in the note's toolbar (it is also copied to the
+     clipboard). It looks like:   <64 hex chars>:<note id>
+
+  B. On the OTHER machine: paste that code into the manager's "Receive" bar
+     (top of the window) and click Receive.
+     - The shared note appears and opens.
+     - Now type in either copy - the text syncs to the other within a second.
+     - Only the receiver dials: do not also Receive in the other direction for
+       the same note.
+
+Notes
+-----
+  - First connection can take a few seconds (peer discovery). The app retries
+    the handshake automatically, so just wait a moment after Receive.
+  - Each machine keeps its own local notes; only the shared note is synced.
+  - To quit: use the tray icon. Closing the console only stops the log view.

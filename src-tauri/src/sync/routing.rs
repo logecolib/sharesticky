@@ -1,0 +1,322 @@
+//! Per-note routing for shared notes: which peers may exchange which note.
+//!
+//! One connection to a peer can carry many notes (see the envelope in
+//! [`transport`](crate::platform::transport)), so being connected says nothing
+//! about what a peer may see. Every frame is checked against the note's
+//! membership here, in Rust, before it leaves for a peer or reaches the webview.
+//!
+//! Until accounts exist, membership comes from the share-code flow. A code
+//! carries the note id, so possessing it is the capability:
+//! - the receiver records the sharer as a member when it accepts a code;
+//! - the sharer admits a peer to a note only when that note is shared locally
+//!   and the peer presents it in a frame.
+//!
+//! A peer is never admitted to anything just because it connected.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use crate::platform::transport::{decode_envelope, encode_envelope, PeerId, Transport, TransportError};
+
+/// Which peers may sync each note. In memory only: like the share code that
+/// creates it, membership does not survive a restart yet.
+#[derive(Debug, Default)]
+pub struct Membership {
+    notes: HashMap<String, HashSet<PeerId>>,
+}
+
+impl Membership {
+    /// Let `peer` sync `note_id`. Returns whether it was newly admitted.
+    pub fn admit(&mut self, note_id: &str, peer: PeerId) -> bool {
+        self.notes.entry(note_id.to_string()).or_default().insert(peer)
+    }
+
+    pub fn is_member(&self, note_id: &str, peer: &PeerId) -> bool {
+        self.notes.get(note_id).is_some_and(|peers| peers.contains(peer))
+    }
+
+    /// The peers that may sync `note_id`, in no particular order.
+    pub fn members(&self, note_id: &str) -> Vec<PeerId> {
+        self.notes
+            .get(note_id)
+            .map(|peers| peers.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Why an inbound frame was not passed on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dropped {
+    /// The bytes were not a well-formed envelope.
+    Malformed(String),
+    /// The sender is not a member of the note, and the note is not shared here,
+    /// so presenting its id grants nothing.
+    NotShared { note_id: String },
+}
+
+/// Decide what to do with a frame from `peer`: hand back the note id and sync
+/// payload to deliver, or say why it was dropped.
+///
+/// `note_is_shared` reports whether a note exists locally and is shared. A
+/// non-member presenting a shared note is admitted (it holds the code); any
+/// other non-member is refused, and admitted to nothing.
+pub fn route_inbound(
+    membership: &Mutex<Membership>,
+    peer: &PeerId,
+    bytes: &[u8],
+    note_is_shared: impl Fn(&str) -> bool,
+) -> Result<(String, Vec<u8>), Dropped> {
+    let (note_id, payload) = decode_envelope(bytes).map_err(|e| Dropped::Malformed(e.to_string()))?;
+    let mut membership = membership.lock().unwrap();
+    if !membership.is_member(&note_id, peer) {
+        if !note_is_shared(&note_id) {
+            return Err(Dropped::NotShared { note_id });
+        }
+        membership.admit(&note_id, peer.clone());
+    }
+    Ok((note_id, payload))
+}
+
+/// Sends a note's frames to that note's members, and nobody else.
+pub struct Router {
+    transport: Arc<dyn Transport>,
+    membership: Arc<Mutex<Membership>>,
+}
+
+impl Router {
+    /// `membership` is shared with the inbound path, which admits peers that
+    /// present a shared note.
+    pub fn new(transport: Arc<dyn Transport>, membership: Arc<Mutex<Membership>>) -> Self {
+        Self { transport, membership }
+    }
+
+    /// Our dialable endpoint id.
+    pub fn endpoint_id(&self) -> String {
+        self.transport.endpoint_id()
+    }
+
+    /// Accept a share code: admit the sharer to the note, then connect to it.
+    pub fn join(&self, peer: PeerId, note_id: &str) -> Result<(), TransportError> {
+        self.membership.lock().unwrap().admit(note_id, peer.clone());
+        self.transport.dial(&peer)
+    }
+
+    /// Send one sync frame for `note_id` to each of its members.
+    ///
+    /// Best-effort per peer: a send to a dropped peer does not stop the others,
+    /// and the sync protocol re-converges when that peer reconnects.
+    pub fn send(&self, note_id: &str, frame: &[u8]) {
+        let envelope = encode_envelope(note_id, frame);
+        // Copy the members out so the lock is not held across network calls.
+        let members = self.membership.lock().unwrap().members(note_id);
+        for peer in members {
+            let _ = self.transport.send(&peer, &envelope);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::transport::fake::{FakeNetwork, FakeTransport};
+    use crate::platform::transport::InboundSink;
+
+    fn peer(id: &str) -> PeerId {
+        PeerId(id.to_string())
+    }
+
+    // --- Membership -------------------------------------------------------
+
+    #[test]
+    fn a_note_has_no_members_until_one_is_admitted() {
+        let m = Membership::default();
+        assert!(m.members("X").is_empty());
+        assert!(!m.is_member("X", &peer("B")));
+    }
+
+    #[test]
+    fn admitting_a_peer_makes_it_a_member_of_that_note_only() {
+        let mut m = Membership::default();
+
+        assert!(m.admit("X", peer("B")));
+
+        assert!(m.is_member("X", &peer("B")));
+        assert!(!m.is_member("Y", &peer("B")));
+        assert_eq!(m.members("X"), vec![peer("B")]);
+    }
+
+    #[test]
+    fn admitting_the_same_peer_twice_reports_it_was_already_a_member() {
+        let mut m = Membership::default();
+        m.admit("X", peer("B"));
+
+        assert!(!m.admit("X", peer("B")));
+        assert_eq!(m.members("X").len(), 1);
+    }
+
+    // --- Inbound ----------------------------------------------------------
+
+    #[test]
+    fn a_frame_from_a_member_is_delivered_with_its_note_and_payload() {
+        let m = Mutex::new(Membership::default());
+        m.lock().unwrap().admit("X", peer("A"));
+
+        let routed = route_inbound(&m, &peer("A"), &encode_envelope("X", b"sync"), |_| false);
+
+        assert_eq!(routed, Ok(("X".to_string(), b"sync".to_vec())));
+    }
+
+    #[test]
+    fn a_peer_presenting_a_shared_note_is_admitted_and_its_frame_delivered() {
+        // The sharer's side: B holds the code for X, so it knows X's id.
+        let m = Mutex::new(Membership::default());
+
+        let routed = route_inbound(&m, &peer("B"), &encode_envelope("X", b"hi"), |n| n == "X");
+
+        assert_eq!(routed, Ok(("X".to_string(), b"hi".to_vec())));
+        assert!(m.lock().unwrap().is_member("X", &peer("B")));
+    }
+
+    #[test]
+    fn a_peer_presenting_a_note_that_is_not_shared_is_dropped_and_admitted_to_nothing() {
+        let m = Mutex::new(Membership::default());
+
+        let routed = route_inbound(&m, &peer("M"), &encode_envelope("private", b"x"), |_| false);
+
+        assert_eq!(routed, Err(Dropped::NotShared { note_id: "private".into() }));
+        assert!(m.lock().unwrap().members("private").is_empty());
+    }
+
+    #[test]
+    fn a_malformed_frame_is_dropped_and_admits_its_sender_to_nothing() {
+        let m = Mutex::new(Membership::default());
+
+        let routed = route_inbound(&m, &peer("M"), &[0x00], |_| true);
+
+        assert!(matches!(routed, Err(Dropped::Malformed(_))));
+        assert!(m.lock().unwrap().notes.is_empty());
+    }
+
+    // --- End to end over the fake network ---------------------------------
+
+    /// One device: a router for outbound, and an inbound sink that routes
+    /// frames through membership and records what reached "the webview".
+    struct Device {
+        router: Router,
+        transport: Arc<FakeTransport>,
+        membership: Arc<Mutex<Membership>>,
+        delivered: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+        shared: Arc<Mutex<HashSet<String>>>,
+    }
+
+    impl Device {
+        fn on(net: &FakeNetwork, id: &str) -> Self {
+            let membership = Arc::new(Mutex::new(Membership::default()));
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let shared = Arc::new(Mutex::new(HashSet::new()));
+
+            let (sink_m, sink_d, sink_s) = (membership.clone(), delivered.clone(), shared.clone());
+            let sink: InboundSink = Arc::new(move |(from, bytes)| {
+                let is_shared = |n: &str| sink_s.lock().unwrap().contains(n);
+                if let Ok(frame) = route_inbound(&sink_m, &from, &bytes, is_shared) {
+                    sink_d.lock().unwrap().push(frame);
+                }
+            });
+
+            let transport = Arc::new(net.endpoint(id, sink));
+            Self {
+                router: Router::new(transport.clone(), membership.clone()),
+                transport,
+                membership,
+                delivered,
+                shared,
+            }
+        }
+
+        /// Mark a note as shared on this device (the toolbar's share button).
+        fn share(&self, note_id: &str) {
+            self.shared.lock().unwrap().insert(note_id.to_string());
+        }
+
+        fn delivered_notes(&self) -> Vec<String> {
+            self.delivered.lock().unwrap().iter().map(|(n, _)| n.clone()).collect()
+        }
+    }
+
+    #[test]
+    fn join_admits_the_sharer_and_dials_it() {
+        let net = FakeNetwork::default();
+        let b = Device::on(&net, "B");
+
+        b.router.join(peer("A"), "X").unwrap();
+
+        assert!(b.membership.lock().unwrap().is_member("X", &peer("A")));
+        assert_eq!(b.transport.dialed(), vec![peer("A")]);
+    }
+
+    #[test]
+    fn a_peer_never_receives_frames_for_a_note_shared_with_someone_else() {
+        // A shares X with B and Y with C.
+        let net = FakeNetwork::default();
+        let a = Device::on(&net, "A");
+        let b = Device::on(&net, "B");
+        let c = Device::on(&net, "C");
+        a.share("X");
+        a.share("Y");
+        b.router.join(peer("A"), "X").unwrap();
+        c.router.join(peer("A"), "Y").unwrap();
+        // Each receiver announces itself, as the sync handshake does.
+        b.router.send("X", b"step1-from-B");
+        c.router.send("Y", b"step1-from-C");
+
+        // A edits both notes.
+        a.router.send("X", b"edit-X");
+        a.router.send("Y", b"edit-Y");
+
+        assert_eq!(b.delivered_notes(), vec!["X"]);
+        assert_eq!(c.delivered_notes(), vec!["Y"]);
+    }
+
+    #[test]
+    fn a_peer_cannot_push_updates_into_a_note_it_was_not_given() {
+        let net = FakeNetwork::default();
+        let a = Device::on(&net, "A");
+        let c = Device::on(&net, "C");
+        a.share("Y");
+        // C was given Y, and tries to write into A's unshared note X.
+        c.router.join(peer("A"), "Y").unwrap();
+        c.membership.lock().unwrap().admit("X", peer("A"));
+
+        c.router.send("X", b"forged-X");
+
+        assert!(a.delivered_notes().is_empty());
+        assert!(!a.membership.lock().unwrap().is_member("X", &peer("C")));
+    }
+
+    #[test]
+    fn frames_for_a_note_with_no_members_go_nowhere() {
+        let net = FakeNetwork::default();
+        let a = Device::on(&net, "A");
+        let b = Device::on(&net, "B");
+        a.share("X");
+
+        a.router.send("X", b"edit-X");
+
+        assert!(b.delivered_notes().is_empty());
+    }
+
+    #[test]
+    fn a_send_to_a_vanished_member_does_not_stop_delivery_to_the_others() {
+        let net = FakeNetwork::default();
+        let a = Device::on(&net, "A");
+        let b = Device::on(&net, "B");
+        // "gone" is a member but has no endpoint on the network any more.
+        a.membership.lock().unwrap().admit("X", peer("gone"));
+        a.membership.lock().unwrap().admit("X", peer("B"));
+        b.membership.lock().unwrap().admit("X", peer("A"));
+
+        a.router.send("X", b"edit-X");
+
+        assert_eq!(b.delivered_notes(), vec!["X"]);
+    }
+}

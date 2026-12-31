@@ -1,4 +1,5 @@
 pub mod lan;
+pub mod hub;
 pub mod note_doc;
 pub mod receive;
 pub mod routing;

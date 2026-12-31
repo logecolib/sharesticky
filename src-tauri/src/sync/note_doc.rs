@@ -22,7 +22,7 @@ use yrs::encoding::read::Error as ReadError;
 use yrs::sync::SyncMessage;
 use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
-use yrs::{Doc, ReadTxn, StateVector, Subscription, Transact, Update};
+use yrs::{Doc, ReadTxn, StateVector, Transact, Update};
 
 use crate::platform::transport::PeerId;
 
@@ -70,9 +70,6 @@ pub struct NoteDoc {
     doc: Doc,
     greeted: HashSet<Conn>,
     dirty: bool,
-    /// Changes the last applied message actually made, as Yjs updates.
-    applied: Arc<Mutex<Vec<Vec<u8>>>>,
-    _observer: Subscription,
 }
 
 impl NoteDoc {
@@ -85,17 +82,7 @@ impl NoteDoc {
                 .apply_update(update)
                 .map_err(|e| SyncError::BadUpdate(e.to_string()))?;
         }
-
-        // Yjs reports an update only when a transaction really changed the
-        // document - new content or new deletions - which is exactly the
-        // "did this change anything?" test the hub needs.
-        let applied: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
-        let sink = applied.clone();
-        let observer = doc
-            .observe_update_v1(move |_, event| sink.lock().unwrap().push(event.update.clone()))
-            .map_err(|e| SyncError::BadUpdate(e.to_string()))?;
-
-        Ok(Self { doc, greeted: HashSet::new(), dirty: false, applied, _observer: observer })
+        Ok(Self { doc, greeted: HashSet::new(), dirty: false })
     }
 
     /// Open the conversation with `conn`: our SyncStep1.
@@ -142,11 +129,25 @@ impl NoteDoc {
     /// Apply a Yjs update; return the changes it actually made.
     fn apply(&mut self, update: &[u8]) -> Result<Vec<Vec<u8>>, SyncError> {
         let update = Update::decode_v1(update)?;
+
+        // Yjs reports an update only when a transaction really changed the
+        // document - new content or new deletions - which is exactly the
+        // "did this change anything?" test the hub needs. Subscribed only for
+        // this call: a subscription cannot cross threads, and the hub's
+        // documents must.
+        let applied: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let sink = applied.clone();
+        let _observer = self
+            .doc
+            .observe_update_v1(move |_, event| sink.lock().unwrap().push(event.update.clone()))
+            .map_err(|e| SyncError::BadUpdate(e.to_string()))?;
+
         self.doc
             .transact_mut()
             .apply_update(update)
             .map_err(|e| SyncError::BadUpdate(e.to_string()))?;
-        Ok(std::mem::take(&mut *self.applied.lock().unwrap()))
+        let changes = std::mem::take(&mut *applied.lock().unwrap());
+        Ok(changes)
     }
 
     /// The whole document, as the bytes we persist in `yjs_state`.
@@ -160,7 +161,7 @@ impl NoteDoc {
     }
 
     #[cfg(test)]
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         use yrs::GetString;
         let fragment = self.doc.get_or_insert_xml_fragment("default");
         fragment.get_string(&self.doc.transact())

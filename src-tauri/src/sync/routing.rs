@@ -110,6 +110,16 @@ impl Router {
         self.transport.dial(&peer)
     }
 
+    /// Decide what to do with a frame from `peer`; see [`route_inbound`].
+    pub fn accept(
+        &self,
+        peer: &PeerId,
+        bytes: &[u8],
+        note_is_shared: impl Fn(&str) -> bool,
+    ) -> Result<(String, Vec<u8>), Dropped> {
+        route_inbound(&self.membership, peer, bytes, note_is_shared)
+    }
+
     /// Send one sync frame for `note_id` to one peer. Best-effort, like `send`.
     pub fn send_to(&self, peer: &PeerId, note_id: &str, frame: &[u8]) {
         let _ = self.transport.send(peer, &encode_envelope(note_id, frame));

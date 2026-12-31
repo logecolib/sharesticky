@@ -98,6 +98,11 @@ pub trait StickyRepo: Send + Sync {
     /// Persist the Yjs document and its derived `content` projection together,
     /// stamping `updated_at` (so the manager re-sorts). One write, kept atomic.
     fn save_doc(&self, id: &str, bytes: &[u8], content: &str) -> Result<(), RepoError>;
+
+    /// Persist the Yjs document alone, stamping `updated_at`, and leave the
+    /// `content` projection as it is. For the sync hub, which holds shared
+    /// notes' documents but cannot render the editor's preview.
+    fn save_state(&self, id: &str, bytes: &[u8]) -> Result<(), RepoError>;
 }
 
 /// Build the `SET` clause and params for an update from the `Some` fields of a
@@ -271,6 +276,16 @@ impl StickyRepo for SqliteRepo {
         )?;
         Ok(())
     }
+
+    fn save_state(&self, id: &str, bytes: &[u8]) -> Result<(), RepoError> {
+        let now = crate::storage::now_millis();
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE stickies SET yjs_state = ?, updated_at = ? WHERE id = ?",
+            rusqlite::params![bytes, now, id],
+        )?;
+        Ok(())
+    }
 }
 
 /// A keyed, migrated in-memory repository for tests in other modules.
@@ -309,6 +324,9 @@ impl StickyRepo for WritesFail {
         self.0.get_doc(id)
     }
     fn save_doc(&self, _: &str, _: &[u8], _: &str) -> Result<(), RepoError> {
+        Err(RepoError::Db("disk full".into()))
+    }
+    fn save_state(&self, _: &str, _: &[u8]) -> Result<(), RepoError> {
         Err(RepoError::Db("disk full".into()))
     }
 }
@@ -429,6 +447,31 @@ mod tests {
         let got = &repo.list().unwrap()[0];
         assert_eq!(got.content, "{\"type\":\"doc\"}");
         assert!(got.updated_at > 1000, "save_doc should stamp updated_at");
+    }
+
+    // The sync hub keeps shared notes' documents in the backend, which cannot
+    // render the editor's preview. It saves the document alone and leaves the
+    // preview to the webview.
+    #[test]
+    fn save_state_stores_the_document_and_leaves_the_preview_alone() {
+        let repo = keyed_repo();
+        repo.create(&sticky("a")).unwrap();
+        repo.save_doc("a", &[1], "{\"type\":\"doc\"}").unwrap();
+
+        repo.save_state("a", &[9, 9]).unwrap();
+
+        assert_eq!(repo.get_doc("a").unwrap(), Some(vec![9, 9]));
+        assert_eq!(repo.list().unwrap()[0].content, "{\"type\":\"doc\"}");
+    }
+
+    #[test]
+    fn save_state_stamps_updated_at() {
+        let repo = keyed_repo();
+        repo.create(&sticky("a")).unwrap();
+
+        repo.save_state("a", &[9]).unwrap();
+
+        assert!(repo.list().unwrap()[0].updated_at > 1000);
     }
 
     #[test]

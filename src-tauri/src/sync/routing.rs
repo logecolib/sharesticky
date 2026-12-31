@@ -42,6 +42,15 @@ impl Membership {
             .map(|peers| peers.iter().cloned().collect())
             .unwrap_or_default()
     }
+
+    /// The notes `peer` may sync, in no particular order.
+    pub fn notes_of(&self, peer: &PeerId) -> Vec<String> {
+        self.notes
+            .iter()
+            .filter(|(_, peers)| peers.contains(peer))
+            .map(|(note, _)| note.clone())
+            .collect()
+    }
 }
 
 /// Why an inbound frame was not passed on.
@@ -99,6 +108,21 @@ impl Router {
     pub fn join(&self, peer: PeerId, note_id: &str) -> Result<(), TransportError> {
         self.membership.lock().unwrap().admit(note_id, peer.clone());
         self.transport.dial(&peer)
+    }
+
+    /// Send one sync frame for `note_id` to one peer. Best-effort, like `send`.
+    pub fn send_to(&self, peer: &PeerId, note_id: &str, frame: &[u8]) {
+        let _ = self.transport.send(peer, &encode_envelope(note_id, frame));
+    }
+
+    /// The peers that may sync `note_id`.
+    pub fn members(&self, note_id: &str) -> Vec<PeerId> {
+        self.membership.lock().unwrap().members(note_id)
+    }
+
+    /// The notes `peer` may sync.
+    pub fn notes_of(&self, peer: &PeerId) -> Vec<String> {
+        self.membership.lock().unwrap().notes_of(peer)
     }
 
     /// Send one sync frame for `note_id` to each of its members.
@@ -245,6 +269,47 @@ mod tests {
         fn delivered_notes(&self) -> Vec<String> {
             self.delivered.lock().unwrap().iter().map(|(n, _)| n.clone()).collect()
         }
+    }
+
+    #[test]
+    fn lists_the_notes_a_peer_may_sync() {
+        let mut m = Membership::default();
+        m.admit("x", PeerId("B".into()));
+        m.admit("y", PeerId("B".into()));
+        m.admit("z", PeerId("C".into()));
+
+        let mut notes = m.notes_of(&PeerId("B".into()));
+        notes.sort();
+
+        assert_eq!(notes, ["x", "y"]);
+        assert!(m.notes_of(&PeerId("nobody".into())).is_empty());
+    }
+
+    #[test]
+    fn send_to_reaches_one_member_only() {
+        let net = FakeNetwork::default();
+        let a = Device::on(&net, "A");
+        let b = Device::on(&net, "B");
+        let c = Device::on(&net, "C");
+        b.share("x");
+        c.share("x");
+        a.membership.lock().unwrap().admit("x", PeerId("B".into()));
+        a.membership.lock().unwrap().admit("x", PeerId("C".into()));
+
+        a.router.send_to(&PeerId("B".into()), "x", b"only-b");
+
+        assert_eq!(*b.delivered.lock().unwrap(), [("x".to_string(), b"only-b".to_vec())]);
+        assert!(c.delivered.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_router_answers_who_shares_what() {
+        let net = FakeNetwork::default();
+        let a = Device::on(&net, "A");
+        a.membership.lock().unwrap().admit("x", PeerId("B".into()));
+
+        assert_eq!(a.router.members("x"), [PeerId("B".into())]);
+        assert_eq!(a.router.notes_of(&PeerId("B".into())), ["x"]);
     }
 
     #[test]

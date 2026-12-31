@@ -16,7 +16,7 @@ import {
   getStickyDoc,
   saveStickyDoc,
   sendSyncFrame,
-  sharingDial,
+  sharingJoin,
   sharingEndpointId,
   updateSticky,
   updateStickyWindowState,
@@ -104,9 +104,9 @@ describe("sharing", () => {
     expect(lastCall()[0]).toBe("sharing_endpoint_id");
   });
 
-  it("dials a peer by id", async () => {
-    await sharingDial("PEER");
-    expect(lastCall()).toEqual(["sharing_dial", { peerId: "PEER" }]);
+  it("joins a shared note through the peer that shared it", async () => {
+    await sharingJoin("PEER", "note1");
+    expect(lastCall()).toEqual(["sharing_join", { peerId: "PEER", noteId: "note1" }]);
   });
 
   it("sends a sync frame as a number array under its note id", async () => {

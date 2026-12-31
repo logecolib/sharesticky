@@ -61,33 +61,37 @@ pub fn run() {
             // (see memory: project_iroh_sidecar); if it cannot start, sharing
             // degrades to a no-op and the rest of the app is unaffected.
             {
-                use commands::sharing::{NoopTransport, Sharing};
+                use commands::sharing::NoopTransport;
                 use platform::iroh_sidecar::IrohSidecarTransport;
-                use platform::transport::{decode_envelope, InboundSink, PeerId, Transport};
-                use std::collections::HashSet;
+                use platform::transport::{InboundSink, Transport};
                 use std::sync::{Arc, Mutex};
+                use storage::repo::{SqliteRepo, StickyRepo};
                 use storage::vault::{ensure_data_key, KeychainStore};
+                use sync::routing::{route_inbound, Membership, Router};
 
                 let id_store = KeychainStore::new("com.sharesticky.app", &suffix("iroh-identity"));
                 let seed = ensure_data_key(&id_store)
                     .map_err(|e| format!("could not obtain identity key: {e}"))?;
 
-                // Shared with the inbound sink so a peer that dials us is learned
-                // and our replies flow back to it.
-                let peers: Arc<Mutex<HashSet<PeerId>>> = Arc::new(Mutex::new(HashSet::new()));
+                // Shared with the inbound sink, which admits a peer that presents
+                // a note shared here, so our replies for that note reach it.
+                let membership = Arc::new(Mutex::new(Membership::default()));
 
                 let app_handle = app.handle().clone();
-                let sink_peers = peers.clone();
+                let sink_membership = membership.clone();
                 let sink: InboundSink = Arc::new(move |(peer, bytes)| {
-                    sink_peers.lock().unwrap().insert(peer.clone());
-                    match decode_envelope(&bytes) {
+                    let note_is_shared = |note_id: &str| {
+                        let repo = app_handle.state::<SqliteRepo>();
+                        matches!(repo.get(note_id), Ok(Some(s)) if s.sharing_tier >= 1)
+                    };
+                    match route_inbound(&sink_membership, &peer, &bytes, note_is_shared) {
                         Ok((note_id, frame)) => {
                             let _ = app_handle.emit(
                                 "sync-frame",
                                 serde_json::json!({ "note_id": note_id, "frame": frame }),
                             );
                         }
-                        Err(e) => log::warn!("dropping malformed frame from {peer}: {e}"),
+                        Err(why) => log::warn!("dropping frame from {peer}: {why:?}"),
                     }
                 });
 
@@ -102,7 +106,7 @@ pub fn run() {
                             Arc::new(NoopTransport)
                         }
                     };
-                app.manage(Sharing::new(transport, peers));
+                app.manage(Router::new(transport, membership));
             }
 
             // Build tray menu
@@ -201,7 +205,7 @@ pub fn run() {
             commands::desktop::set_sticky_desktops,
             commands::desktop::show_desktop_menu,
             commands::sharing::sharing_endpoint_id,
-            commands::sharing::sharing_dial,
+            commands::sharing::sharing_join,
             commands::sharing::send_sync_frame,
             commands::sharing::accept_shared_sticky,
         ])

@@ -7,7 +7,7 @@ import {
   placeAndFocusSticky,
   listDesktops,
   attachedScreens,
-  sharingDial,
+  sharingJoin,
   acceptSharedSticky,
   openStickyWindow,
   updateSticky,
@@ -201,7 +201,7 @@ function ManagerWindow() {
     const endpointId = code.slice(0, sep);
     const noteId = code.slice(sep + 1);
     try {
-      await sharingDial(endpointId);
+      await sharingJoin(endpointId, noteId);
       const sticky = await acceptSharedSticky(noteId);
       // Tag it with the current desktop, like a locally created note, so it
       // shows under the "This desktop" filter instead of being hidden as an

@@ -126,6 +126,7 @@ pub mod fake {
     #[derive(Clone, Default)]
     pub struct FakeNetwork {
         sinks: Arc<Mutex<HashMap<PeerId, InboundSink>>>,
+        offline: Arc<Mutex<std::collections::HashSet<PeerId>>>,
     }
 
     impl FakeNetwork {
@@ -140,6 +141,22 @@ pub mod fake {
                 net: self.clone(),
                 dialed: Arc::new(Mutex::new(Vec::new())),
             }
+        }
+
+        /// Take an endpoint off the network, or put it back.
+        pub fn set_offline(&self, id: &str, offline: bool) {
+            let mut set = self.offline.lock().unwrap();
+            if offline {
+                set.insert(PeerId(id.to_string()));
+            } else {
+                set.remove(&PeerId(id.to_string()));
+            }
+        }
+
+        /// Can these two endpoints reach each other right now?
+        fn linked(&self, a: &PeerId, b: &PeerId) -> bool {
+            let offline = self.offline.lock().unwrap();
+            !offline.contains(a) && !offline.contains(b)
         }
     }
 
@@ -163,6 +180,9 @@ pub mod fake {
         /// Report a session event to this end (about `peer`) and to `peer`
         /// (about us), when both are on the network.
         fn tell_both_ends(&self, peer: &PeerId, event: fn(PeerId) -> NetEvent) {
+            if !self.net.linked(&self.id, peer) {
+                return;
+            }
             // Clone the sinks out so no lock is held while they run; a sink may
             // well send in response.
             let (mine, theirs) = {
@@ -188,6 +208,9 @@ pub mod fake {
         }
 
         fn send(&self, peer: &PeerId, frame: &[u8]) -> Result<(), TransportError> {
+            if !self.net.linked(&self.id, peer) {
+                return Err(TransportError::NotConnected(peer.0.clone()));
+            }
             let sink = self
                 .net
                 .sinks
@@ -319,6 +342,36 @@ mod tests {
             a.send(&PeerId("ghost".into()), b"x"),
             Err(TransportError::NotConnected("ghost".into()))
         );
+    }
+
+    // Offline divergence: both sides edit while apart, then reconnect.
+    #[test]
+    fn fake_offline_endpoint_neither_sends_nor_receives() {
+        let net = FakeNetwork::default();
+        let (sink_b, seen_b) = collector();
+        let a = net.endpoint("A", collector().0);
+        let b = net.endpoint("B", sink_b);
+
+        net.set_offline("A", true);
+
+        assert!(matches!(a.send(&PeerId("B".into()), b"x"), Err(TransportError::NotConnected(_))));
+        assert!(matches!(b.send(&PeerId("A".into()), b"x"), Err(TransportError::NotConnected(_))));
+        a.dial(&PeerId("B".into())).unwrap();
+        assert!(seen_b.lock().unwrap().is_empty(), "no session while offline");
+    }
+
+    #[test]
+    fn fake_endpoint_back_online_works_again() {
+        let net = FakeNetwork::default();
+        let (sink_b, seen_b) = collector();
+        let a = net.endpoint("A", collector().0);
+        let _b = net.endpoint("B", sink_b);
+        net.set_offline("A", true);
+
+        net.set_offline("A", false);
+        a.send(&PeerId("B".into()), b"x").unwrap();
+
+        assert_eq!(seen_b.lock().unwrap().len(), 1);
     }
 
     #[test]

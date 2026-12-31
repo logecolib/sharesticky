@@ -12,6 +12,9 @@ use crate::platform::placement::ALL_DESKTOPS;
 /// Prefix marking a menu item as a virtual-desktop choice.
 const MENU_PREFIX: &str = "vd:";
 
+/// Prefix marking a menu item as a "Move to" destination.
+const MOVE_PREFIX: &str = "mv:";
+
 /// A desktop the user can pick from the menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopChoice {
@@ -60,11 +63,7 @@ pub fn menu_entries(sticky_id: &str, desktops: &[DesktopChoice], assigned: &str)
         .iter()
         .map(|desktop| MenuEntry {
             id: menu_id(sticky_id, &desktop.id),
-            label: if desktop.is_current {
-                format!("{} (current)", desktop.name)
-            } else {
-                desktop.name.clone()
-            },
+            label: label_for(desktop),
             checked: !pinned_everywhere && assigned.contains(desktop.id.as_str()),
         })
         .collect();
@@ -76,6 +75,46 @@ pub fn menu_entries(sticky_id: &str, desktops: &[DesktopChoice], assigned: &str)
     });
 
     entries
+}
+
+/// Name a "Move to" item for a (sticky, desktop) pair.
+pub fn move_id(sticky_id: &str, desktop_id: &str) -> String {
+    format!("{MOVE_PREFIX}{sticky_id}:{desktop_id}")
+}
+
+/// Recover the (sticky, desktop) pair from a "Move to" item id.
+pub fn parse_move_id(id: &str) -> Option<(&str, &str)> {
+    id.strip_prefix(MOVE_PREFIX)?.split_once(':')
+}
+
+/// The "Move to" destinations for a sticky.
+///
+/// Every desktop, except the one a note already sits on alone - moving there
+/// would do nothing. Never "All desktops": Move puts a note on exactly one.
+pub fn move_entries(sticky_id: &str, desktops: &[DesktopChoice], assigned: &str) -> Vec<MenuEntry> {
+    let assigned: Vec<&str> = assigned.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let only_on = match assigned.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    };
+
+    desktops
+        .iter()
+        .filter(|desktop| Some(desktop.id.as_str()) != only_on)
+        .map(|desktop| MenuEntry {
+            id: move_id(sticky_id, &desktop.id),
+            label: label_for(desktop),
+            checked: false,
+        })
+        .collect()
+}
+
+fn label_for(desktop: &DesktopChoice) -> String {
+    if desktop.is_current {
+        format!("{} (current)", desktop.name)
+    } else {
+        desktop.name.clone()
+    }
 }
 
 #[cfg(test)]
@@ -208,6 +247,56 @@ mod tests {
 
             assert!(entries[0].checked);
             assert!(entries[1].checked);
+        }
+    }
+
+    mod move_to {
+        use super::*;
+
+        #[test]
+        fn round_trips_a_move_item() {
+            let id = move_id(STICKY, DESK_B);
+
+            assert_eq!(parse_move_id(&id), Some((STICKY, DESK_B)));
+        }
+
+        #[test]
+        fn a_move_item_is_never_read_as_a_tick_box() {
+            assert_eq!(parse_menu_id(&move_id(STICKY, DESK_B)), None);
+        }
+
+        #[test]
+        fn a_tick_box_is_never_read_as_a_move() {
+            assert_eq!(parse_move_id(&menu_id(STICKY, DESK_B)), None);
+            assert_eq!(parse_move_id("quit"), None);
+        }
+
+        #[test]
+        fn offers_every_desktop_the_note_is_not_solely_on() {
+            let entries = move_entries(STICKY, &desktops(), DESK_A);
+
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].id, move_id(STICKY, DESK_B));
+            assert_eq!(entries[0].label, "Personal");
+            assert!(!entries[0].checked);
+        }
+
+        #[test]
+        fn offers_every_desktop_for_a_note_on_several() {
+            let entries = move_entries(STICKY, &desktops(), &format!("{DESK_A},{DESK_B}"));
+
+            let labels: Vec<_> = entries.iter().map(|e| e.label.as_str()).collect();
+            assert_eq!(labels, ["Work (current)", "Personal"]);
+        }
+
+        #[test]
+        fn offers_every_desktop_for_a_note_on_all_of_them() {
+            assert_eq!(move_entries(STICKY, &desktops(), ALL_DESKTOPS).len(), 2);
+        }
+
+        #[test]
+        fn offers_every_desktop_for_an_unassigned_note() {
+            assert_eq!(move_entries(STICKY, &desktops(), "").len(), 2);
         }
     }
 }

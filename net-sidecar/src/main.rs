@@ -66,7 +66,7 @@ struct Net {
 async fn main() -> Result<()> {
     // One writer task owns stdout so interleaved events never corrupt a line.
     let (events, mut event_rx) = mpsc::unbounded_channel::<Event>();
-    let writer = tokio::spawn(async move {
+    tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some(ev) = event_rx.recv().await {
             if let Ok(mut line) = serde_json::to_string(&ev) {
@@ -141,9 +141,10 @@ async fn main() -> Result<()> {
         }
     }
 
-    drop(events);
-    let _ = writer.await;
-    Ok(())
+    // stdin closed: the app has gone (or dropped us). Exit now. Waiting for the
+    // writer to drain would hang forever, because the accept loop and session
+    // tasks hold their own `events` senders, so its channel never closes.
+    std::process::exit(0)
 }
 
 async fn bind(seed_hex: &str, events: EventTx) -> Result<Arc<Net>> {

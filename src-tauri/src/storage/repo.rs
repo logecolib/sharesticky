@@ -273,6 +273,16 @@ impl StickyRepo for SqliteRepo {
     }
 }
 
+/// A keyed, migrated in-memory repository for tests in other modules.
+#[cfg(test)]
+pub(crate) fn test_repo() -> SqliteRepo {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "key", "test-key").unwrap();
+    conn.execute_batch(crate::storage::database::MIGRATION_V1).unwrap();
+    conn.execute_batch(crate::storage::database::MIGRATION_V2).unwrap();
+    SqliteRepo::new(conn)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

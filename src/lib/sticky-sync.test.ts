@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Sticky } from "./tauri-bridge";
-import { applyStickyUpdate, debounce, STICKY_UPDATED_EVENT } from "./sticky-sync";
+import { applyStickyUpdate, debounce, placementChangeFor, STICKY_UPDATED_EVENT } from "./sticky-sync";
 
 // Each window is its own webview with its own store, so edits made in a sticky
 // window reach the manager only as events. These helpers are what the manager
@@ -167,5 +167,23 @@ describe("debounce", () => {
     vi.advanceTimersByTime(500);
 
     expect(fn).not.toHaveBeenCalled();
+  });
+});
+
+describe("placementChangeFor", () => {
+  it("keeps only the desktop assignment of an update for this sticky", () => {
+    const update = { id: "a", changes: { desktop_id: "{B}", content: "older text" } };
+
+    expect(placementChangeFor(update, "a")).toEqual({ id: "a", changes: { desktop_id: "{B}" } });
+  });
+
+  it("ignores an update for another sticky", () => {
+    expect(placementChangeFor({ id: "b", changes: { desktop_id: "{B}" } }, "a")).toBeNull();
+  });
+
+  // A window hears its own content announcements back, slightly late. Folding
+  // them in would rewind what the user has typed since.
+  it("ignores an update that does not move the sticky", () => {
+    expect(placementChangeFor({ id: "a", changes: { content: "older text" } }, "a")).toBeNull();
   });
 });

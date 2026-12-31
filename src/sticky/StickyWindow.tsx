@@ -8,7 +8,7 @@ import StickyEditor from "./StickyEditor";
 import StickyToolbar from "./StickyToolbar";
 import { useStickiesStore } from "../store/stickies";
 import { parseDesktopIds } from "../lib/desktop-visibility";
-import { debounce, STICKY_UPDATED_EVENT } from "../lib/sticky-sync";
+import { debounce, placementChangeFor, STICKY_UPDATED_EVENT, type StickyUpdatePayload } from "../lib/sticky-sync";
 import { SyncEngine } from "../lib/sync-protocol";
 import {
   docFromBytes,
@@ -38,6 +38,7 @@ function StickyWindow({ label }: StickyWindowProps) {
   const loaded = useStickiesStore((s) => s.loaded);
   const getSticky = useStickiesStore((s) => s.getSticky);
   const updateStickyMeta = useStickiesStore((s) => s.updateStickyMeta);
+  const applyRemoteUpdate = useStickiesStore((s) => s.applyRemoteUpdate);
   const [sticky, setSticky] = useState<Sticky | undefined>();
   const [ydoc, setYdoc] = useState<Y.Doc | null>(null);
 
@@ -204,6 +205,16 @@ function StickyWindow({ label }: StickyWindowProps) {
       unlistenResized.then((fn) => fn());
     };
   }, [loaded, stickyId]);
+
+  // "Move to" is handled in Rust, which then announces the new assignment.
+  // Take it, so the next desktop menu ticks the right desktop.
+  useEffect(() => {
+    const unlisten = listen<StickyUpdatePayload>(STICKY_UPDATED_EVENT, (event) => {
+      const change = placementChangeFor(event.payload, stickyId);
+      if (change) applyRemoteUpdate(change);
+    });
+    return () => { unlisten.then((fn) => fn()); };
+  }, [stickyId, applyRemoteUpdate]);
 
   // Handle desktop menu actions from the Rust global on_menu_event handler
   useEffect(() => {

@@ -8,9 +8,7 @@ import {
   listDesktops,
   attachedScreens,
   sharingJoin,
-  acceptSharedSticky,
-  openStickyWindow,
-  updateSticky,
+  receiveSharedSticky,
 } from "../lib/tauri-bridge";
 import type { Sticky, DesktopInfo } from "../lib/tauri-bridge";
 import {
@@ -192,8 +190,10 @@ function ManagerWindow() {
     await createSticky(color);
   };
 
-  // Accept a shared note: paste "<endpoint id>:<note id>", dial the sharer, and
-  // materialise the note locally under the same id so both sync one document.
+  // Accept a shared note: paste "<endpoint id>:<note id>", join the sharer,
+  // then receive the note onto this desktop. The backend decides placement and
+  // opens a new note without taking focus; a note received again is left
+  // where the user put it.
   const handleAcceptShare = async () => {
     const code = shareInput.trim();
     const sep = code.indexOf(":");
@@ -202,20 +202,7 @@ function ManagerWindow() {
     const noteId = code.slice(sep + 1);
     try {
       await sharingJoin(endpointId, noteId);
-      const sticky = await acceptSharedSticky(noteId);
-      // Tag it with the current desktop, like a locally created note, so it
-      // shows under the "This desktop" filter instead of being hidden as an
-      // unassigned ("") note. Desktop assignment is local and does not sync.
-      try {
-        const desktopId = await getCurrentDesktopId();
-        if (desktopId) {
-          await updateSticky(noteId, { desktop_id: desktopId });
-          sticky.desktop_id = desktopId;
-        }
-      } catch {
-        // Desktop detection unavailable; the manager then shows all notes anyway.
-      }
-      await openStickyWindow(sticky);
+      await receiveSharedSticky(noteId);
       await loadStickies();
       setShareInput("");
     } catch (e) {

@@ -178,7 +178,12 @@ pub fn run() {
             // The id format is owned by commands::desktop_menu, which also
             // produces it - so the two halves cannot drift apart untested.
             {
-                if let Some((sticky_id, desktop_id)) = commands::desktop_menu::parse_menu_id(&id) {
+                if let Some((sticky_id, desktop_id)) = commands::desktop_menu::parse_move_id(&id) {
+                    log::info!("Move menu action: sticky={sticky_id} desktop={desktop_id}");
+                    if let Err(e) = commands::desktop::perform_move(app, sticky_id, desktop_id) {
+                        log::warn!("Move to {desktop_id} failed for sticky {sticky_id}: {e}");
+                    }
+                } else if let Some((sticky_id, desktop_id)) = commands::desktop_menu::parse_menu_id(&id) {
                     log::info!("Desktop menu action: sticky={sticky_id} desktop={desktop_id}");
                     let _ = app.emit("desktop-menu-action", serde_json::json!({
                         "sticky_id": sticky_id,
@@ -202,12 +207,13 @@ pub fn run() {
             commands::desktop::get_current_desktop_id,
             commands::desktop::get_sticky_desktop_id,
             commands::desktop::move_sticky_to_desktop,
+            commands::desktop::move_sticky_to,
             commands::desktop::set_sticky_desktops,
             commands::desktop::show_desktop_menu,
             commands::sharing::sharing_endpoint_id,
             commands::sharing::sharing_join,
             commands::sharing::send_sync_frame,
-            commands::sharing::accept_shared_sticky,
+            commands::sharing::receive_shared_sticky,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ShareSticky");

@@ -91,9 +91,12 @@ export async function sendSyncFrame(noteId: string, frame: Uint8Array): Promise<
   return invoke("send_sync_frame", { noteId, frame: Array.from(frame) });
 }
 
-/** Accept a shared note by id: materialise it locally (idempotent) and return it. */
-export async function acceptSharedSticky(id: string): Promise<Sticky> {
-  return invoke<Sticky>("accept_shared_sticky", { id });
+/**
+ * Receive a shared note onto this desktop. A new note opens without taking
+ * focus; a note already here is returned unchanged.
+ */
+export async function receiveSharedSticky(id: string): Promise<Sticky> {
+  return invoke<Sticky>("receive_shared_sticky", { id });
 }
 
 /** Subscribe to inbound sync frames from peers, routed by note id. */
@@ -185,6 +188,11 @@ export async function getStickyDesktopId(stickyId: string): Promise<string> {
 
 export async function moveStickyToDesktop(stickyId: string, desktopId: string): Promise<void> {
   return invoke("move_sticky_to_desktop", { stickyId, desktopId });
+}
+
+/** Put a note on exactly one desktop, replacing its assignment. */
+export async function moveStickyTo(stickyId: string, desktopId: string): Promise<void> {
+  return invoke("move_sticky_to", { stickyId, desktopId });
 }
 
 export async function setStickyDesktops(stickyId: string, desktopIds: string[]): Promise<void> {

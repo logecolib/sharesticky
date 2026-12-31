@@ -20,6 +20,21 @@ export interface StickyUpdatePayload {
   changes: Partial<Sticky>;
 }
 
+/**
+ * The part of an update a sticky's own window should take: its desktop
+ * assignment, when something else (the "Move to" menu) changed it.
+ *
+ * Everything else is dropped. A window hears its own content announcements
+ * back a little late, and folding them in would rewind its typing.
+ */
+export function placementChangeFor(
+  { id, changes }: StickyUpdatePayload,
+  stickyId: string,
+): StickyUpdatePayload | null {
+  if (id !== stickyId || changes.desktop_id === undefined) return null;
+  return { id, changes: { desktop_id: changes.desktop_id } };
+}
+
 /** Fold an incoming change into the stickies a window already has. */
 export function applyStickyUpdate(
   stickies: Map<string, Sticky>,

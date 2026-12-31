@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 
 use super::availability::{resolve_current_desktop, Resolved};
-use super::desktop_id::DesktopId;
+use super::desktop_id::{is_null_desktop, DesktopId};
 use super::placement::{placement_for, Placement};
 
 /// An opaque OS window handle. On Windows this wraps an `HWND`.
@@ -108,7 +108,7 @@ pub fn wait_until_registered<V: VirtualDesktops + ?Sized>(
                 // An all-zero id means the window is registered but assigned to
                 // no desktop, which is what taskbar hiding does. Never settle
                 // on it.
-                _ if id.trim_matches(|c| c == '{' || c == '}').replace(['-', '0'], "").is_empty() => {
+                _ if is_null_desktop(&id) => {
                     last = DesktopError::Failed(format!("window reports a null desktop ({id})"));
                 }
                 Some(target) if !id.eq_ignore_ascii_case(target) => {

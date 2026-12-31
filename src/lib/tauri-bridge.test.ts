@@ -9,7 +9,8 @@ const { invoke } = vi.hoisted(() => ({ invoke: vi.fn(() => Promise.resolve()) })
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 import {
-  acceptSharedSticky,
+  receiveSharedSticky,
+  moveStickyTo,
   createSticky,
   deleteSticky,
   getAllStickies,
@@ -114,8 +115,13 @@ describe("sharing", () => {
     expect(lastCall()).toEqual(["send_sync_frame", { noteId: "note1", frame: [1, 2, 3] }]);
   });
 
-  it("accepts a shared note by id", async () => {
-    await acceptSharedSticky("note1");
-    expect(lastCall()).toEqual(["accept_shared_sticky", { id: "note1" }]);
+  it("receives a shared note by id", async () => {
+    await receiveSharedSticky("note1");
+    expect(lastCall()).toEqual(["receive_shared_sticky", { id: "note1" }]);
+  });
+
+  it("moves a note to one desktop", async () => {
+    await moveStickyTo("note1", "{DESK}");
+    expect(lastCall()).toEqual(["move_sticky_to", { stickyId: "note1", desktopId: "{DESK}" }]);
   });
 });

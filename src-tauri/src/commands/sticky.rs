@@ -19,7 +19,7 @@ pub struct StickyWindowOptions {
 /// So a flow that focuses on create and then focuses again after moving the
 /// window has its second call silently refused - which looks exactly like
 /// "activation does not switch desktops".
-fn ensure_sticky_window(
+pub(crate) fn ensure_sticky_window(
     app: &tauri::AppHandle,
     options: &StickyWindowOptions,
 ) -> Result<tauri::WebviewWindow, String> {

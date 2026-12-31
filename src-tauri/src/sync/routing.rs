@@ -119,7 +119,7 @@ impl Router {
 mod tests {
     use super::*;
     use crate::platform::transport::fake::{FakeNetwork, FakeTransport};
-    use crate::platform::transport::InboundSink;
+    use crate::platform::transport::{InboundSink, NetEvent};
 
     /// What reached "the webview" on a test device: (note id, sync payload).
     type Delivered = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
@@ -219,7 +219,8 @@ mod tests {
             let shared = Arc::new(Mutex::new(HashSet::new()));
 
             let (sink_m, sink_d, sink_s) = (membership.clone(), delivered.clone(), shared.clone());
-            let sink: InboundSink = Arc::new(move |(from, bytes)| {
+            let sink: InboundSink = Arc::new(move |event| {
+                let NetEvent::Frame(from, bytes) = event else { return };
                 let is_shared = |n: &str| sink_s.lock().unwrap().contains(n);
                 if let Ok(frame) = route_inbound(&sink_m, &from, &bytes, is_shared) {
                     sink_d.lock().unwrap().push(frame);
@@ -365,7 +366,8 @@ mod tests {
                 let delivered = Arc::new(Mutex::new(Vec::new()));
                 let shared = Arc::new(Mutex::new(HashSet::new()));
                 let (sink_m, sink_d, sink_s) = (membership.clone(), delivered.clone(), shared.clone());
-                let sink: InboundSink = Arc::new(move |(from, bytes)| {
+                let sink: InboundSink = Arc::new(move |event| {
+                    let NetEvent::Frame(from, bytes) = event else { return };
                     let is_shared = |n: &str| sink_s.lock().unwrap().contains(n);
                     if let Ok(frame) = route_inbound(&sink_m, &from, &bytes, is_shared) {
                         sink_d.lock().unwrap().push(frame);

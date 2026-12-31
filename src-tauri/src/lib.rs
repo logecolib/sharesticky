@@ -63,7 +63,7 @@ pub fn run() {
             {
                 use commands::sharing::NoopTransport;
                 use platform::iroh_sidecar::IrohSidecarTransport;
-                use platform::transport::{InboundSink, Transport};
+                use platform::transport::{InboundSink, NetEvent, Transport};
                 use std::sync::{Arc, Mutex};
                 use storage::repo::{SqliteRepo, StickyRepo};
                 use storage::vault::{ensure_data_key, KeychainStore};
@@ -79,7 +79,8 @@ pub fn run() {
 
                 let app_handle = app.handle().clone();
                 let sink_membership = membership.clone();
-                let sink: InboundSink = Arc::new(move |(peer, bytes)| {
+                let sink: InboundSink = Arc::new(move |event| {
+                    let NetEvent::Frame(peer, bytes) = event else { return };
                     let note_is_shared = |note_id: &str| {
                         let repo = app_handle.state::<SqliteRepo>();
                         matches!(repo.get(note_id), Ok(Some(s)) if s.sharing_tier >= 1)

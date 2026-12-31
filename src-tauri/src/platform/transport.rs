@@ -46,14 +46,23 @@ impl fmt::Display for TransportError {
 
 impl std::error::Error for TransportError {}
 
-/// One frame inbound from a peer: who sent it, and its opaque bytes. What the
-/// bytes mean (which note, which sync message) is decoded a layer up.
-pub type Inbound = (PeerId, Vec<u8>);
+/// Something the network tells us.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetEvent {
+    /// A frame from a peer: who sent it, and its opaque bytes. What the bytes
+    /// mean (which note, which sync message) is decoded a layer up.
+    Frame(PeerId, Vec<u8>),
+    /// A session with this peer is open; frames can flow both ways. The moment
+    /// to run a catch-up, since anything sent before it was dropped.
+    Connected(PeerId),
+    /// The session with this peer ended.
+    Disconnected(PeerId),
+}
 
-/// Where a transport delivers inbound frames. Production forwards them to the
-/// webview as a Tauri event; tests collect them in a vec. Keeping this a
-/// callback (not a channel) frees the trait from any runtime/channel type.
-pub type InboundSink = Arc<dyn Fn(Inbound) + Send + Sync>;
+/// Where a transport delivers what it hears. Production hands events to the
+/// sync hub; tests collect them in a vec. Keeping this a callback (not a
+/// channel) frees the trait from any runtime/channel type.
+pub type InboundSink = Arc<dyn Fn(NetEvent) + Send + Sync>;
 
 /// Operations we need from the peer-to-peer network.
 ///
@@ -145,6 +154,26 @@ pub mod fake {
         pub fn dialed(&self) -> Vec<PeerId> {
             self.dialed.lock().unwrap().clone()
         }
+
+        /// End the session with `peer`, as a dropped connection would.
+        pub fn hang_up(&self, peer: &PeerId) {
+            self.tell_both_ends(peer, NetEvent::Disconnected);
+        }
+
+        /// Report a session event to this end (about `peer`) and to `peer`
+        /// (about us), when both are on the network.
+        fn tell_both_ends(&self, peer: &PeerId, event: fn(PeerId) -> NetEvent) {
+            // Clone the sinks out so no lock is held while they run; a sink may
+            // well send in response.
+            let (mine, theirs) = {
+                let sinks = self.net.sinks.lock().unwrap();
+                (sinks.get(&self.id).cloned(), sinks.get(peer).cloned())
+            };
+            if let (Some(mine), Some(theirs)) = (mine, theirs) {
+                mine(event(peer.clone()));
+                theirs(event(self.id.clone()));
+            }
+        }
     }
 
     impl Transport for FakeTransport {
@@ -154,15 +183,20 @@ pub mod fake {
 
         fn dial(&self, peer: &PeerId) -> Result<(), TransportError> {
             self.dialed.lock().unwrap().push(peer.clone());
+            self.tell_both_ends(peer, NetEvent::Connected);
             Ok(())
         }
 
         fn send(&self, peer: &PeerId, frame: &[u8]) -> Result<(), TransportError> {
-            let sinks = self.net.sinks.lock().unwrap();
-            let sink = sinks
+            let sink = self
+                .net
+                .sinks
+                .lock()
+                .unwrap()
                 .get(peer)
+                .cloned()
                 .ok_or_else(|| TransportError::NotConnected(peer.0.clone()))?;
-            sink((self.id.clone(), frame.to_vec()));
+            sink(NetEvent::Frame(self.id.clone(), frame.to_vec()));
             Ok(())
         }
     }
@@ -217,7 +251,7 @@ mod tests {
         ));
     }
 
-    fn collector() -> (InboundSink, Arc<Mutex<Vec<Inbound>>>) {
+    fn collector() -> (InboundSink, Arc<Mutex<Vec<NetEvent>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink_seen = seen.clone();
         let sink: InboundSink = Arc::new(move |inbound| sink_seen.lock().unwrap().push(inbound));
@@ -234,9 +268,47 @@ mod tests {
         a.send(&PeerId("B".into()), b"hello").unwrap();
 
         let seen = seen_b.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].0, PeerId("A".into()));
-        assert_eq!(seen[0].1, b"hello");
+        assert_eq!(*seen, [NetEvent::Frame(PeerId("A".into()), b"hello".to_vec())]);
+    }
+
+    // Catch-up runs when a session opens, so both ends must hear about it.
+    #[test]
+    fn fake_dial_reports_the_new_session_at_both_ends() {
+        let net = FakeNetwork::default();
+        let (sink_a, seen_a) = collector();
+        let (sink_b, seen_b) = collector();
+        let a = net.endpoint("A", sink_a);
+        let _b = net.endpoint("B", sink_b);
+
+        a.dial(&PeerId("B".into())).unwrap();
+
+        assert_eq!(*seen_a.lock().unwrap(), [NetEvent::Connected(PeerId("B".into()))]);
+        assert_eq!(*seen_b.lock().unwrap(), [NetEvent::Connected(PeerId("A".into()))]);
+    }
+
+    #[test]
+    fn fake_dial_to_nobody_reports_nothing() {
+        let net = FakeNetwork::default();
+        let (sink_a, seen_a) = collector();
+        let a = net.endpoint("A", sink_a);
+
+        a.dial(&PeerId("ghost".into())).unwrap();
+
+        assert!(seen_a.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn fake_hang_up_reports_the_lost_session_at_both_ends() {
+        let net = FakeNetwork::default();
+        let (sink_a, seen_a) = collector();
+        let (sink_b, seen_b) = collector();
+        let a = net.endpoint("A", sink_a);
+        let _b = net.endpoint("B", sink_b);
+
+        a.hang_up(&PeerId("B".into()));
+
+        assert_eq!(*seen_a.lock().unwrap(), [NetEvent::Disconnected(PeerId("B".into()))]);
+        assert_eq!(*seen_b.lock().unwrap(), [NetEvent::Disconnected(PeerId("A".into()))]);
     }
 
     #[test]

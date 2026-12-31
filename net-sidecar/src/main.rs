@@ -12,6 +12,8 @@
 //! sidecar -> app (stdout):
 //!   {"t":"ready","id":"<hex id>"}       bound; here is our dialable id
 //!   {"t":"frame","peer":"<hex id>","frame":"<base64>"}  inbound frame
+//!   {"t":"connected","peer":"<hex id>"}     a session opened; frames now flow
+//!   {"t":"disconnected","peer":"<hex id>"}  that session ended
 //!   {"t":"log","msg":"..."}  /  {"t":"error","msg":"..."}
 //!
 //! Frames are opaque here; their meaning (which note) is an envelope the app
@@ -31,6 +33,9 @@ use tokio::sync::mpsc;
 /// Application protocol id. Bumped if the on-stream framing ever changes.
 const ALPN: &[u8] = b"sharesticky/sync/0";
 
+/// How long quitting may spend telling peers their sessions are over.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Reject an absurd length prefix rather than allocating on a corrupt/hostile
 /// peer. Notes are tiny; 64 MiB is far above any real Yjs state.
 const MAX_FRAME: usize = 64 * 1024 * 1024;
@@ -48,6 +53,8 @@ enum Command {
 enum Event {
     Ready { id: String },
     Frame { peer: String, frame: String },
+    Connected { peer: String },
+    Disconnected { peer: String },
     Log { msg: String },
     Error { msg: String },
 }
@@ -141,9 +148,16 @@ async fn main() -> Result<()> {
         }
     }
 
-    // stdin closed: the app has gone (or dropped us). Exit now. Waiting for the
-    // writer to drain would hang forever, because the accept loop and session
-    // tasks hold their own `events` senders, so its channel never closes.
+    // stdin closed: the app has gone (or dropped us). Close the endpoint so
+    // peers hear the sessions end now, rather than after an idle timeout - but
+    // never let a slow close keep us alive.
+    if let Some(net) = &net {
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, net.endpoint.close()).await;
+    }
+
+    // Exit now. Waiting for the writer to drain would hang forever, because the
+    // accept loop and session tasks hold their own `events` senders, so its
+    // channel never closes.
     std::process::exit(0)
 }
 
@@ -258,6 +272,7 @@ async fn run_session(net: Arc<Net>, peer: String, conn: Connection, initiator: b
     // Writer task: drain the per-peer queue, framing each with a u32 length.
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     net.sessions.lock().unwrap().insert(peer.clone(), tx);
+    let _ = net.events.send(Event::Connected { peer: peer.clone() });
     let writer = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             let len = (frame.len() as u32).to_be_bytes();
@@ -293,4 +308,5 @@ async fn run_session(net: Arc<Net>, peer: String, conn: Connection, initiator: b
 
     net.sessions.lock().unwrap().remove(&peer);
     writer.abort();
+    let _ = net.events.send(Event::Disconnected { peer });
 }

@@ -35,7 +35,7 @@ src-tauri/src/             Rust backend
   platform/                port + fake, pure policy/encoding, probe; windows.rs is the COM shim
   storage/database.rs      SQLite schema (migrations v1, v2)
   storage/encryption.rs    AES encryption (STUB)
-  sync/                    yrs_manager, lan, transport (STUBS)
+  sync/                    note_doc (yrs), receive, routing; lan, transport (STUBS)
 ```
 
 ## Current status

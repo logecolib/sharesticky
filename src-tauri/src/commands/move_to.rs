@@ -80,7 +80,7 @@ mod tests {
     use super::*;
     use crate::platform::placement::ALL_DESKTOPS;
     use crate::platform::virtual_desktops::fake::FakeVirtualDesktops;
-    use crate::storage::repo::{test_repo, RepoError, SqliteRepo, Sticky};
+    use crate::storage::repo::{test_repo, SqliteRepo, Sticky, WritesFail};
 
     const NOTE: &str = "7d1c9a8e-4b1f-4c55-9a0e-3f2b6d7e8a91";
     const DESK_A: &str = "{3F9D399E-C0CF-41D2-9743-5A229563DEDA}";
@@ -116,33 +116,6 @@ mod tests {
 
     fn stored(repo: &impl StickyRepo) -> String {
         repo.get(NOTE).unwrap().unwrap().desktop_id
-    }
-
-    /// A repository whose writes fail, to exercise recovery.
-    struct WritesFail(SqliteRepo);
-
-    impl StickyRepo for WritesFail {
-        fn list(&self) -> Result<Vec<Sticky>, RepoError> {
-            self.0.list()
-        }
-        fn create(&self, sticky: &Sticky) -> Result<(), RepoError> {
-            self.0.create(sticky)
-        }
-        fn get(&self, id: &str) -> Result<Option<Sticky>, RepoError> {
-            self.0.get(id)
-        }
-        fn update(&self, _: &str, _: &StickyPatch, _: bool) -> Result<(), RepoError> {
-            Err(RepoError::Db("disk full".into()))
-        }
-        fn delete(&self, id: &str) -> Result<(), RepoError> {
-            self.0.delete(id)
-        }
-        fn get_doc(&self, id: &str) -> Result<Option<Vec<u8>>, RepoError> {
-            self.0.get_doc(id)
-        }
-        fn save_doc(&self, id: &str, bytes: &[u8], content: &str) -> Result<(), RepoError> {
-            self.0.save_doc(id, bytes, content)
-        }
     }
 
     mod a_successful_move {

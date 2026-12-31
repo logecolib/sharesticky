@@ -111,7 +111,7 @@ pub fn receive<R: StickyRepo + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::repo::{test_repo, StickyPatch};
+    use crate::storage::repo::{test_repo, StickyPatch, WritesFail};
 
     const NOTE: &str = "7d1c9a8e-4b1f-4c55-9a0e-3f2b6d7e8a91";
     const DESK_A: &str = "{3F9D399E-C0CF-41D2-9743-5A229563DEDA}";
@@ -265,6 +265,15 @@ mod tests {
 
             assert_eq!(repo.get(NOTE).unwrap(), Some(private_note()));
         }
+    }
+
+    #[test]
+    fn reports_a_note_that_could_not_be_saved() {
+        let repo = WritesFail(test_repo());
+
+        let result = receive(&repo, NOTE, Some(DESK_A), 5000);
+
+        assert!(matches!(result, Err(ReceiveError::Storage(e)) if e.contains("disk full")));
     }
 
     #[test]

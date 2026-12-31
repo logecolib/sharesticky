@@ -283,6 +283,36 @@ pub(crate) fn test_repo() -> SqliteRepo {
     SqliteRepo::new(conn)
 }
 
+/// A repository that reads normally but refuses every write, to exercise
+/// recovery paths in other modules.
+#[cfg(test)]
+pub(crate) struct WritesFail(pub SqliteRepo);
+
+#[cfg(test)]
+impl StickyRepo for WritesFail {
+    fn list(&self) -> Result<Vec<Sticky>, RepoError> {
+        self.0.list()
+    }
+    fn create(&self, _: &Sticky) -> Result<(), RepoError> {
+        Err(RepoError::Db("disk full".into()))
+    }
+    fn get(&self, id: &str) -> Result<Option<Sticky>, RepoError> {
+        self.0.get(id)
+    }
+    fn update(&self, _: &str, _: &StickyPatch, _: bool) -> Result<(), RepoError> {
+        Err(RepoError::Db("disk full".into()))
+    }
+    fn delete(&self, _: &str) -> Result<(), RepoError> {
+        Err(RepoError::Db("disk full".into()))
+    }
+    fn get_doc(&self, id: &str) -> Result<Option<Vec<u8>>, RepoError> {
+        self.0.get_doc(id)
+    }
+    fn save_doc(&self, _: &str, _: &[u8], _: &str) -> Result<(), RepoError> {
+        Err(RepoError::Db("disk full".into()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

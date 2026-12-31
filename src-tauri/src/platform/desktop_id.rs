@@ -18,6 +18,9 @@ pub enum DesktopIdError {
     MalformedShape(String),
     /// A group was not valid hexadecimal, or had the wrong width.
     InvalidHex(String),
+    /// The all-zero id. Windows reports it for a window assigned to no desktop
+    /// (taskbar hiding does this); it is never a desktop anyone can be on.
+    Null,
 }
 
 impl std::fmt::Display for DesktopIdError {
@@ -25,6 +28,7 @@ impl std::fmt::Display for DesktopIdError {
         match self {
             Self::MalformedShape(s) => write!(f, "malformed desktop id: {s}"),
             Self::InvalidHex(s) => write!(f, "invalid hex in desktop id: {s}"),
+            Self::Null => write!(f, "the null desktop id is not a desktop"),
         }
     }
 }
@@ -93,6 +97,22 @@ pub fn parse_desktop_id(s: &str) -> Result<[u8; 16], DesktopIdError> {
     }
 
     Ok(bytes)
+}
+
+/// Is this the all-zero desktop id (`GUID_NULL`)?
+///
+/// A malformed id is not null - it is simply not an id.
+pub fn is_null_desktop(s: &str) -> bool {
+    parse_desktop_id(s).is_ok_and(|bytes| bytes == [0u8; 16])
+}
+
+/// Accept `s` as somewhere a note can be placed: a well-formed id that is not
+/// the null desktop.
+pub fn usable_desktop(s: &str) -> Result<DesktopId, DesktopIdError> {
+    if parse_desktop_id(s)? == [0u8; 16] {
+        return Err(DesktopIdError::Null);
+    }
+    Ok(s.to_string())
 }
 
 /// Split a `VirtualDesktopIDs` registry blob into individual desktop ids.
@@ -214,5 +234,44 @@ mod tests {
         blob.extend_from_slice(&[0xAB; 7]); // truncated tail
 
         assert_eq!(parse_desktop_id_list(&blob), vec![REAL_ID.to_string()]);
+    }
+
+    mod usable {
+        use super::*;
+
+        const NULL_ID: &str = "{00000000-0000-0000-0000-000000000000}";
+
+        #[test]
+        fn the_all_zero_id_is_the_null_desktop() {
+            assert!(is_null_desktop(NULL_ID));
+            assert!(is_null_desktop("00000000-0000-0000-0000-000000000000"));
+        }
+
+        #[test]
+        fn a_real_desktop_is_not_null() {
+            assert!(!is_null_desktop(REAL_ID));
+        }
+
+        #[test]
+        fn a_malformed_id_is_not_mistaken_for_null() {
+            assert!(!is_null_desktop(""));
+            assert!(!is_null_desktop("{}"));
+        }
+
+        #[test]
+        fn a_real_desktop_is_a_usable_target() {
+            assert_eq!(usable_desktop(REAL_ID), Ok(REAL_ID.to_string()));
+        }
+
+        #[test]
+        fn the_null_desktop_is_never_a_usable_target() {
+            assert_eq!(usable_desktop(NULL_ID), Err(DesktopIdError::Null));
+        }
+
+        #[test]
+        fn a_malformed_id_is_not_a_usable_target() {
+            assert!(matches!(usable_desktop("not-a-guid"), Err(DesktopIdError::MalformedShape(_))));
+            assert!(matches!(usable_desktop(""), Err(DesktopIdError::MalformedShape(_))));
+        }
     }
 }

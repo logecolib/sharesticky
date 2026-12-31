@@ -8,12 +8,12 @@
 //! received note. Who may sync which note is decided in
 //! [`sync::routing`](crate::sync::routing).
 
-use tauri::State;
-use uuid::Uuid;
+use tauri::{Emitter, Manager, State};
 
 use crate::platform::transport::{PeerId, Transport, TransportError};
 use crate::storage::now_millis;
-use crate::storage::repo::{SqliteRepo, Sticky, StickyRepo};
+use crate::storage::repo::{SqliteRepo, Sticky};
+use crate::sync::receive::{receive, Receipt};
 use crate::sync::routing::Router;
 
 /// Our dialable endpoint id, to hand to a peer so they can connect back.
@@ -35,34 +35,33 @@ pub fn send_sync_frame(router: State<'_, Router>, note_id: String, frame: Vec<u8
     router.send(&note_id, &frame);
 }
 
-/// Accept a shared note by id: create a local row with that exact id - so both
-/// sides address the same Yjs document - if one does not already exist, marked
-/// shared. Returns the sticky to open. Idempotent.
+/// Receive a shared note onto this desktop.
+///
+/// What happens to storage is decided in [`sync::receive`](crate::sync::receive).
+/// Only a note that is new here gets a window, and that window is shown
+/// without activating it: a note arriving must not take the keyboard from
+/// whatever the user is typing into. Receiving a note again touches no window.
 #[tauri::command]
-pub fn accept_shared_sticky(repo: State<'_, SqliteRepo>, id: String) -> Result<Sticky, String> {
-    if let Some(existing) = repo.get(&id).map_err(|e| e.to_string())? {
-        return Ok(existing);
+pub async fn receive_shared_sticky(app: tauri::AppHandle, id: String) -> Result<Sticky, String> {
+    let repo = app.state::<SqliteRepo>();
+    let current = crate::commands::desktop::get_current_desktop_id().ok();
+    let receipt = receive(&*repo, &id, current.as_deref(), now_millis()).map_err(|e| e.to_string())?;
+
+    if let Receipt::Created(sticky) = &receipt {
+        crate::commands::sticky::ensure_sticky_window(
+            &app,
+            &crate::commands::sticky::StickyWindowOptions {
+                id: sticky.id.clone(),
+                position_x: sticky.position_x,
+                position_y: sticky.position_y,
+                width: sticky.width,
+                height: sticky.height,
+                pinned: sticky.pinned == 1,
+            },
+        )?;
+        let _ = app.emit("stickies-changed", ());
     }
-    let now = now_millis();
-    let sticky = Sticky {
-        id,
-        doc_id: Uuid::new_v4().to_string(),
-        content: "{}".into(),
-        color: "#c8e6c9".into(), // a received note gets a distinct default tint
-        desktop_id: String::new(),
-        position_x: 150.0,
-        position_y: 150.0,
-        width: 250.0,
-        height: 200.0,
-        pinned: 0,
-        is_open: 1,
-        sharing_tier: 1,
-        share_key: String::new(),
-        created_at: now,
-        updated_at: now,
-    };
-    repo.create(&sticky).map_err(|e| e.to_string())?;
-    Ok(sticky)
+    Ok(receipt.sticky().clone())
 }
 
 /// A transport that is present but does nothing, so the sharing commands degrade

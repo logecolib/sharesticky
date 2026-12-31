@@ -87,6 +87,60 @@ pub fn move_sticky_to_desktop(
     }
 }
 
+/// Move a note onto exactly one desktop, replacing its assignment.
+///
+/// The decisions - validation, ordering, recovery - live in
+/// [`move_to`](super::move_to); this is only the wiring.
+#[tauri::command]
+pub fn move_sticky_to(app: tauri::AppHandle, sticky_id: String, desktop_id: String) -> Result<(), String> {
+    perform_move(&app, &sticky_id, &desktop_id)
+}
+
+/// Shared by the command and the "Move to" menu.
+pub fn perform_move(app: &tauri::AppHandle, sticky_id: &str, target: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use tauri::Emitter;
+
+        use crate::platform::virtual_desktops::WindowHandle;
+        use crate::storage::repo::SqliteRepo;
+
+        let vds = app
+            .try_state::<VirtualDesktopService>()
+            .ok_or("virtual desktops are not available")?;
+        let repo = app.state::<SqliteRepo>();
+        let window = app
+            .get_webview_window(&format!("sticky-{sticky_id}"))
+            .and_then(|w| w.hwnd().ok())
+            .map(|hwnd| WindowHandle(hwnd.0 as isize));
+
+        let assigned = super::move_to::move_to(&*vds, &*repo, window, sticky_id, target)
+            .map_err(|e| e.to_string())?;
+
+        // A note on one desktop is not tracked by the monitor (see
+        // set_sticky_desktops). Forget any earlier multi-desktop or
+        // all-desktops entry, or the monitor would pull the note back.
+        if let Some(state) = app.try_state::<DesktopMonitorState>() {
+            if let Ok(mut map) = state.sticky_desktops.lock() {
+                map.remove(sticky_id);
+            }
+        }
+
+        // Same event the windows already use to share metadata changes.
+        let _ = app.emit(
+            "sticky-updated",
+            serde_json::json!({ "id": sticky_id, "changes": { "desktop_id": assigned } }),
+        );
+        log::info!("Moved sticky {sticky_id} to {assigned}");
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, sticky_id, target);
+        Err("Move is only available on Windows".into())
+    }
+}
+
 /// Set which desktops a sticky should appear on.
 /// desktop_ids: list of desktop GUIDs, or ["*"] for all desktops.
 /// Empty list means current desktop only (no monitoring).
@@ -125,7 +179,7 @@ pub async fn show_desktop_menu(
     sticky_id: String,
     current_desktop_id: String,
 ) -> Result<(), String> {
-    use tauri::menu::{CheckMenuItemBuilder, MenuBuilder};
+    use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 
     #[cfg(target_os = "windows")]
     let desktops = {
@@ -154,6 +208,21 @@ pub async fn show_desktop_menu(
         .ok_or_else(|| format!("Window not found: {label}"))?;
 
     let mut menu_builder = MenuBuilder::new(&app);
+
+    // "Move to" first: one step to a single desktop, without the tick-box
+    // path that deletes a note when its last desktop is unticked.
+    let moves = super::desktop_menu::move_entries(&sticky_id, &choices, &current_desktop_id);
+    if !moves.is_empty() {
+        let mut submenu = SubmenuBuilder::new(&app, "Move to");
+        for entry in &moves {
+            let item = MenuItemBuilder::with_id(&entry.id, &entry.label)
+                .build(&app)
+                .map_err(|e| e.to_string())?;
+            submenu = submenu.item(&item);
+        }
+        let submenu = submenu.build().map_err(|e| e.to_string())?;
+        menu_builder = menu_builder.item(&submenu).separator();
+    }
 
     // The last entry is always "All desktops"; it gets a separator before it.
     let last = entries.len().saturating_sub(1);

@@ -1,22 +1,24 @@
 # ShareSticky — Project Brief
 
-_Last reviewed: 2026-07-19_
+_Last reviewed: 2026-12-24_
 
 ## What it is
 
 ShareSticky is a **desktop sticky-notes app for Windows**, built to be aware of
 **Windows virtual desktops**. Notes live as small borderless windows on the
 desktop and are managed from a central manager window that sits in the system
-tray. The long-term vision is **peer-to-peer sharing** of notes (LAN first, then
-cloud relay) with **end-to-end encryption** — hence the name "ShareSticky."
+tray. The goal is **sharing a note with coworkers by email**: invited people get
+the note on their own desktops and edit it live — hence the name "ShareSticky."
+Content syncs peer-to-peer; a small server handles only accounts, invitations
+and permissions (decided 2026-12-24, see [docs/sharing-plan.md](docs/sharing-plan.md)).
 
 ## Tech stack
 
 - **Shell:** [Tauri 2](https://tauri.app/) (Rust backend + WebView2 frontend)
 - **Frontend:** React 19 + TypeScript, Vite 6, Zustand (state), TipTap (rich-text editor)
-- **Storage:** SQLite via `tauri-plugin-sql` (single `stickies` table)
+- **Storage:** SQLite encrypted at rest with SQLCipher (`rusqlite`), key in the OS keychain
 - **Platform integration:** `windows` crate 0.58 (COM `IVirtualDesktopManager`, registry reads)
-- **Planned sync:** Yjs / Yrs CRDTs, mDNS + TCP for LAN, AES-256-GCM encryption
+- **Sync:** each note is a Yjs document; peers exchange updates over [iroh](https://iroh.computer) (QUIC), run in a separate `net-sidecar` process
 
 ## Architecture at a glance
 
@@ -38,14 +40,15 @@ src-tauri/src/             Rust backend
 
 ## Current status
 
-**Phase 2 is complete and merged.** Everything below is on `main` with CI green.
+**Phases 1–3b are merged.** Everything below is on `main` with CI green.
 
 | Phase | Scope | Status |
 |-------|-------|--------|
 | **Phase 1** | Local sticky notes: create, edit (rich text), move, color, persist to SQLite | ✅ Working |
 | **Phase 2** | Virtual desktop awareness: per-desktop tagging, follow/pin, manager filter and desktop labels, travel-to-desktop, session restore | ✅ Working |
-| **Phase 3** | P2P sync (Yjs/Yrs CRDTs, LAN via mDNS+TCP) | ⛔ Not started — stub files only |
-| **Phase 4** | WebRTC sync + AES-256-GCM encryption for shared notes | ⛔ Not started — stub files only |
+| **Phase 3a** | Notes as Yjs documents; database encrypted at rest | ✅ Working |
+| **Phase 3b** | Live sharing of one note between two machines over iroh, using a pasted share code | ✅ Working (two-machine test) |
+| **Next** | Email invitations, accounts and a sharing/permissions server — see [docs/sharing-plan.md](docs/sharing-plan.md) | 📝 Planned |
 
 What Phase 2 ended up covering: stickies tagged to one, several, or all
 desktops; a manager that follows the user everywhere; a "This desktop" filter
@@ -167,16 +170,14 @@ It writes to `ShareSticky-portable` next to the repo (outside git); pass
 
 ## Suggested next tasks
 
-1. **Start Phase 3** — implement `yrs_manager` (CRDT docs persisted to the
-   `yjs_state` BLOB) before touching transport/LAN. The port-and-fake pattern
-   used for virtual desktops applies directly to transport.
+1. **Follow the sharing plan** — [docs/sharing-plan.md](docs/sharing-plan.md)
+   lists the order: per-note routing isolation, receive-and-place, background
+   sync, then the server.
 2. **Guard against a null desktop id** — a window whose desktop has been
    cleared to GUID_NULL reports `{00000000-...}`, which
    `get_sticky_desktop_id` would happily return and the frontend would store in
    `desktop_id`. Nothing rejects it today.
-3. **Wire up sharing command registry** — `commands/sharing.rs` exists and is
-   declared but isn't registered in `lib.rs`'s `invoke_handler`.
-4. **Do not reintroduce taskbar hiding.** Measured and decided against - see
+3. **Do not reintroduce taskbar hiding.** Measured and decided against - see
    the Phase 2 notes. If Windows ever exposes a supported way to drop a taskbar
    button without touching desktop assignment, the probe to re-check it already
    exists.

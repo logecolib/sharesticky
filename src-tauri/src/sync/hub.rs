@@ -46,7 +46,7 @@ impl SyncHub {
     /// Handle something the network told us.
     pub fn on_net(&self, repo: &dyn StickyRepo, event: NetEvent) {
         match event {
-            NetEvent::Frame(peer, bytes) => self.from_peer(repo, peer, &bytes),
+            NetEvent::Frame(peer, bytes) => self.on_peer_frame(repo, peer, &bytes),
             // Frames sent before a session existed were dropped, so a new
             // session starts with a catch-up on every note this peer shares.
             NetEvent::Connected(peer) => {
@@ -73,7 +73,7 @@ impl SyncHub {
     }
 
     /// Handle a sync frame from a note's window.
-    pub fn from_window(&self, repo: &dyn StickyRepo, note_id: &str, frame: &[u8]) -> Result<(), String> {
+    pub fn on_window_frame(&self, repo: &dyn StickyRepo, note_id: &str, frame: &[u8]) -> Result<(), String> {
         if !is_shared(repo, note_id) {
             return Err(format!("note {note_id} is not shared"));
         }
@@ -91,7 +91,7 @@ impl SyncHub {
         }
     }
 
-    fn from_peer(&self, repo: &dyn StickyRepo, peer: PeerId, bytes: &[u8]) {
+    fn on_peer_frame(&self, repo: &dyn StickyRepo, peer: PeerId, bytes: &[u8]) {
         let (note_id, frame) = match self.router.accept(&peer, bytes, |note_id| is_shared(repo, note_id)) {
             Ok(routed) => routed,
             Err(why) => {
@@ -242,7 +242,7 @@ mod tests {
 
         /// The user types `text` into this device's window of the note.
         fn type_in_window(&self, client: u64, text: &str) {
-            self.hub.from_window(&*self.repo, NOTE, &edit(client, text)).unwrap();
+            self.hub.on_window_frame(&*self.repo, NOTE, &edit(client, text)).unwrap();
         }
 
         /// The note's text as saved on this device.
@@ -364,6 +364,23 @@ mod tests {
         }
 
         #[test]
+        fn an_edit_reaches_only_the_people_the_note_was_shared_with() {
+            let net = FakeNetwork::default();
+            let a = Device::on(&net, "A");
+            let b = Device::on(&net, "B");
+            let outsider = Device::on(&net, "C");
+            a.has_shared_note();
+            b.has_shared_note().join(&a);
+            outsider.has_shared_note(); // same note id, never given the code
+            outsider.transport.dial(&PeerId("A".into())).unwrap();
+
+            a.type_in_window(1, "for b only");
+
+            assert!(b.saved_text().contains("for b only"));
+            assert!(outsider.saved_text().is_empty());
+        }
+
+        #[test]
         fn a_note_that_is_not_shared_cannot_be_written_into() {
             let net = FakeNetwork::default();
             let a = Device::on(&net, "A");
@@ -401,7 +418,7 @@ mod tests {
             let a = Device::on(&net, "A");
             a.has_shared_note();
 
-            a.hub.from_window(&*a.repo, NOTE, &step1_from_an_empty_window()).unwrap();
+            a.hub.on_window_frame(&*a.repo, NOTE, &step1_from_an_empty_window()).unwrap();
 
             assert_eq!(a.windows.kinds(), [STEP2, STEP1]);
         }
@@ -411,10 +428,10 @@ mod tests {
             let net = FakeNetwork::default();
             let a = Device::on(&net, "A");
             a.has_shared_note();
-            a.hub.from_window(&*a.repo, NOTE, &step1_from_an_empty_window()).unwrap();
+            a.hub.on_window_frame(&*a.repo, NOTE, &step1_from_an_empty_window()).unwrap();
             a.windows.delivered.lock().unwrap().clear();
 
-            a.hub.from_window(&*a.repo, NOTE, &step1_from_an_empty_window()).unwrap();
+            a.hub.on_window_frame(&*a.repo, NOTE, &step1_from_an_empty_window()).unwrap();
 
             assert_eq!(a.windows.kinds(), [STEP2]);
         }
@@ -424,11 +441,11 @@ mod tests {
             let net = FakeNetwork::default();
             let a = Device::on(&net, "A");
             a.has_shared_note();
-            a.hub.from_window(&*a.repo, NOTE, &step1_from_an_empty_window()).unwrap();
+            a.hub.on_window_frame(&*a.repo, NOTE, &step1_from_an_empty_window()).unwrap();
             a.hub.window_closed(NOTE);
             a.windows.delivered.lock().unwrap().clear();
 
-            a.hub.from_window(&*a.repo, NOTE, &step1_from_an_empty_window()).unwrap();
+            a.hub.on_window_frame(&*a.repo, NOTE, &step1_from_an_empty_window()).unwrap();
 
             assert_eq!(a.windows.kinds(), [STEP2, STEP1]);
         }
@@ -476,7 +493,7 @@ mod tests {
             let a = Device::on(&net, "A");
             a.repo.create(&Sticky { sharing_tier: 0, ..shared_note() }).unwrap();
 
-            let result = a.hub.from_window(&*a.repo, NOTE, &edit(1, "mine"));
+            let result = a.hub.on_window_frame(&*a.repo, NOTE, &edit(1, "mine"));
 
             assert!(result.is_err());
             assert!(a.repo.get_doc(NOTE).unwrap().is_none());
@@ -488,7 +505,7 @@ mod tests {
             let a = Device::on(&net, "A");
             a.has_shared_note();
 
-            assert!(a.hub.from_window(&*a.repo, NOTE, &[0x07]).is_err());
+            assert!(a.hub.on_window_frame(&*a.repo, NOTE, &[0x07]).is_err());
         }
 
         #[test]
@@ -500,7 +517,7 @@ mod tests {
             let failing = WritesFail(test_repo());
             failing.0.create(&shared_note()).unwrap();
 
-            let result = a.hub.from_window(&failing, NOTE, &edit(1, "lost"));
+            let result = a.hub.on_window_frame(&failing, NOTE, &edit(1, "lost"));
 
             assert!(result.is_err());
         }

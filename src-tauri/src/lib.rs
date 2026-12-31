@@ -63,11 +63,12 @@ pub fn run() {
             {
                 use commands::sharing::NoopTransport;
                 use platform::iroh_sidecar::IrohSidecarTransport;
-                use platform::transport::{InboundSink, NetEvent, Transport};
-                use std::sync::{Arc, Mutex};
-                use storage::repo::{SqliteRepo, StickyRepo};
+                use platform::transport::{InboundSink, Transport};
+                use std::sync::{Arc, Mutex, OnceLock};
+                use storage::repo::SqliteRepo;
                 use storage::vault::{ensure_data_key, KeychainStore};
-                use sync::routing::{route_inbound, Membership, Router};
+                use sync::hub::SyncHub;
+                use sync::routing::{Membership, Router};
 
                 let id_store = KeychainStore::new("com.sharesticky.app", &suffix("iroh-identity"));
                 let seed = ensure_data_key(&id_store)
@@ -77,22 +78,15 @@ pub fn run() {
                 // a note shared here, so our replies for that note reach it.
                 let membership = Arc::new(Mutex::new(Membership::default()));
 
+                // Network events go to the sync hub. The hub needs the router,
+                // which needs the transport, which needs this sink - so the
+                // sink finds the hub through a cell filled in below.
+                let hub_cell: Arc<OnceLock<Arc<SyncHub>>> = Arc::new(OnceLock::new());
                 let app_handle = app.handle().clone();
-                let sink_membership = membership.clone();
+                let sink_hub = hub_cell.clone();
                 let sink: InboundSink = Arc::new(move |event| {
-                    let NetEvent::Frame(peer, bytes) = event else { return };
-                    let note_is_shared = |note_id: &str| {
-                        let repo = app_handle.state::<SqliteRepo>();
-                        matches!(repo.get(note_id), Ok(Some(s)) if s.sharing_tier >= 1)
-                    };
-                    match route_inbound(&sink_membership, &peer, &bytes, note_is_shared) {
-                        Ok((note_id, frame)) => {
-                            let _ = app_handle.emit(
-                                "sync-frame",
-                                serde_json::json!({ "note_id": note_id, "frame": frame }),
-                            );
-                        }
-                        Err(why) => log::warn!("dropping frame from {peer}: {why:?}"),
+                    if let Some(hub) = sink_hub.get() {
+                        hub.on_net(&*app_handle.state::<SqliteRepo>(), event);
                     }
                 });
 
@@ -107,7 +101,14 @@ pub fn run() {
                             Arc::new(NoopTransport)
                         }
                     };
-                app.manage(Router::new(transport, membership));
+                let router = Arc::new(Router::new(transport, membership));
+                let hub = Arc::new(SyncHub::new(
+                    router.clone(),
+                    Arc::new(commands::sharing::TauriWindows(app.handle().clone())),
+                ));
+                let _ = hub_cell.set(hub.clone());
+                app.manage(router);
+                app.manage(hub);
             }
 
             // Build tray menu
@@ -214,6 +215,7 @@ pub fn run() {
             commands::sharing::sharing_endpoint_id,
             commands::sharing::sharing_join,
             commands::sharing::send_sync_frame,
+            commands::sharing::sync_window_closed,
             commands::sharing::receive_shared_sticky,
         ])
         .run(tauri::generate_context!())

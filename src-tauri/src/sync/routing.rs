@@ -134,24 +134,19 @@ impl Router {
     pub fn notes_of(&self, peer: &PeerId) -> Vec<String> {
         self.membership.lock().unwrap().notes_of(peer)
     }
-
-    /// Send one sync frame for `note_id` to each of its members.
-    ///
-    /// Best-effort per peer: a send to a dropped peer does not stop the others,
-    /// and the sync protocol re-converges when that peer reconnects.
-    pub fn send(&self, note_id: &str, frame: &[u8]) {
-        let envelope = encode_envelope(note_id, frame);
-        // Copy the members out so the lock is not held across network calls.
-        let members = self.membership.lock().unwrap().members(note_id);
-        for peer in members {
-            let _ = self.transport.send(&peer, &envelope);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Send to every member of a note, as the sync hub does when it passes a
+    /// change on.
+    fn broadcast(router: &Router, note_id: &str, frame: &[u8]) {
+        for peer in router.members(note_id) {
+            router.send_to(&peer, note_id, frame);
+        }
+    }
     use crate::platform::transport::fake::{FakeNetwork, FakeTransport};
     use crate::platform::transport::{InboundSink, NetEvent};
 
@@ -352,12 +347,12 @@ mod tests {
         b.router.join(peer("A"), "X").unwrap();
         c.router.join(peer("A"), "Y").unwrap();
         // Each receiver announces itself, as the sync handshake does.
-        b.router.send("X", b"step1-from-B");
-        c.router.send("Y", b"step1-from-C");
+        broadcast(&b.router, "X", b"step1-from-B");
+        broadcast(&c.router, "Y", b"step1-from-C");
 
         // A edits both notes.
-        a.router.send("X", b"edit-X");
-        a.router.send("Y", b"edit-Y");
+        broadcast(&a.router, "X", b"edit-X");
+        broadcast(&a.router, "Y", b"edit-Y");
 
         assert_eq!(b.delivered_notes(), vec!["X"]);
         assert_eq!(c.delivered_notes(), vec!["Y"]);
@@ -373,7 +368,7 @@ mod tests {
         c.router.join(peer("A"), "Y").unwrap();
         c.membership.lock().unwrap().admit("X", peer("A"));
 
-        c.router.send("X", b"forged-X");
+        broadcast(&c.router, "X", b"forged-X");
 
         assert!(a.delivered_notes().is_empty());
         assert!(!a.membership.lock().unwrap().is_member("X", &peer("C")));
@@ -386,7 +381,7 @@ mod tests {
         let b = Device::on(&net, "B");
         a.share("X");
 
-        a.router.send("X", b"edit-X");
+        broadcast(&a.router, "X", b"edit-X");
 
         assert!(b.delivered_notes().is_empty());
     }
@@ -401,7 +396,7 @@ mod tests {
         a.membership.lock().unwrap().admit("X", peer("B"));
         b.membership.lock().unwrap().admit("X", peer("A"));
 
-        a.router.send("X", b"edit-X");
+        broadcast(&a.router, "X", b"edit-X");
 
         assert_eq!(b.delivered_notes(), vec!["X"]);
     }
@@ -484,12 +479,12 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(60);
             while !(b.has("X", b"edit-X") && c.has("Y", b"edit-Y")) {
                 assert!(Instant::now() < deadline, "edits did not arrive within 60s");
-                b.router.send("X", b"step1-from-B");
-                c.router.send("Y", b"step1-from-C");
+                broadcast(&b.router, "X", b"step1-from-B");
+                broadcast(&c.router, "Y", b"step1-from-C");
                 // C also tries to write into X, which it was never given.
-                c.router.send("X", b"forged-X");
-                a.router.send("X", b"edit-X");
-                a.router.send("Y", b"edit-Y");
+                broadcast(&c.router, "X", b"forged-X");
+                broadcast(&a.router, "X", b"edit-X");
+                broadcast(&a.router, "Y", b"edit-Y");
                 std::thread::sleep(Duration::from_millis(500));
             }
             // Give any stray frame time to arrive before checking for absence.

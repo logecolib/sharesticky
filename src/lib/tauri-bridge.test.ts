@@ -10,6 +10,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 import {
   receiveSharedSticky,
+  syncWindowClosed,
   moveStickyTo,
   createSticky,
   deleteSticky,
@@ -113,6 +114,11 @@ describe("sharing", () => {
   it("sends a sync frame as a number array under its note id", async () => {
     await sendSyncFrame("note1", new Uint8Array([1, 2, 3]));
     expect(lastCall()).toEqual(["send_sync_frame", { noteId: "note1", frame: [1, 2, 3] }]);
+  });
+
+  it("tells the backend a shared note's window closed", async () => {
+    await syncWindowClosed("note1");
+    expect(lastCall()).toEqual(["sync_window_closed", { noteId: "note1" }]);
   });
 
   it("receives a shared note by id", async () => {

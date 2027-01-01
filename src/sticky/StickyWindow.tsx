@@ -24,7 +24,9 @@ import {
   saveStickyDoc,
   sendSyncFrame,
   onSyncFrame,
+  syncWindowClosed,
 } from "../lib/tauri-bridge";
+import { syncsThroughBackend } from "../lib/shared-sync";
 import type { Sticky } from "../lib/tauri-bridge";
 import "../styles/sticky.css";
 
@@ -60,10 +62,14 @@ function StickyWindow({ label }: StickyWindowProps) {
       } else {
         // First time for this note: migrate its stored TipTap JSON into a doc
         // and persist immediately, so `yjs_state` becomes the source of truth.
+        // A shared note's document is the backend's to save; the seeded
+        // content reaches it through sync instead.
         doc = seedDocFromContent(sticky.content);
-        await saveStickyDoc(stickyId, encodeDoc(doc), projectToContent(doc)).catch((e) =>
-          console.error("seed sticky doc:", e),
-        );
+        if (!syncsThroughBackend(sticky)) {
+          await saveStickyDoc(stickyId, encodeDoc(doc), projectToContent(doc)).catch((e) =>
+            console.error("seed sticky doc:", e),
+          );
+        }
       }
       if (cancelled) {
         doc.destroy();
@@ -77,18 +83,24 @@ function StickyWindow({ label }: StickyWindowProps) {
   }, [sticky, stickyId, ydoc]);
 
   // Persist edits (debounced) and announce the derived preview to the manager.
+  // A shared note's document is saved by the backend, which this window syncs
+  // with; the window saves only the preview, which the backend cannot render.
+  const shared = sticky ? syncsThroughBackend(sticky) : false;
   useEffect(() => {
     if (!ydoc) return;
-    const save = debounce(() => {
+    const persist = () => {
       const content = projectToContent(ydoc);
-      saveStickyDoc(stickyId, encodeDoc(ydoc), content).catch((e) =>
-        console.error("save sticky doc:", e),
-      );
-      // The manager updates its preview + re-sorts off this event (unchanged bus).
+      // updateStickyContent also announces the preview to the manager.
+      if (shared) return useStickiesStore.getState().updateStickyContent(stickyId, content);
+      // The manager updates its preview + re-sorts off this event.
       emit(STICKY_UPDATED_EVENT, {
         id: stickyId,
         changes: { content, updated_at: Date.now() },
       }).catch(() => {});
+      return saveStickyDoc(stickyId, encodeDoc(ydoc), content);
+    };
+    const save = debounce(() => {
+      persist().catch((e) => console.error("save sticky doc:", e));
     }, 400);
 
     ydoc.on("update", save);
@@ -96,16 +108,16 @@ function StickyWindow({ label }: StickyWindowProps) {
       ydoc.off("update", save);
       save.cancel();
       // Best-effort flush of the final state on unmount/close.
-      saveStickyDoc(stickyId, encodeDoc(ydoc), projectToContent(ydoc)).catch(() => {});
+      persist().catch(() => {});
     };
-  }, [ydoc, stickyId]);
+  }, [ydoc, stickyId, shared]);
 
-  // Live sharing: while this note is shared, sync its Yjs doc with connected
-  // peers. The engine sends local edits out and applies inbound frames; the
-  // persistence effect above then saves whatever it merges and updates the
-  // manager preview, so remote edits are stored and shown like local ones.
+  // Live sharing: a shared note's doc syncs with the backend's copy, which
+  // syncs with the note's peers whether or not this window is open. The
+  // backend is always there, so one handshake is enough: it answers with what
+  // we lack and asks for what it lacks.
   useEffect(() => {
-    if (!ydoc || !sticky || sticky.sharing_tier < 1) return;
+    if (!ydoc || !shared) return;
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     const engine = new SyncEngine(ydoc, (frame) => {
@@ -116,30 +128,17 @@ function StickyWindow({ label }: StickyWindowProps) {
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
+      // Listen first, then ask, so the answer is not missed.
+      if (!cancelled) engine.start();
     });
-
-    // Bootstrap the handshake across the connect race: a peer session may not
-    // exist yet when we first announce (dial is async), and both sides must send
-    // step-1 for a full two-way catch-up. Re-announcing a few times covers that;
-    // repeat step-1s are idempotent, and live updates carry edits afterwards.
-    engine.start();
-    let ticks = 0;
-    const bootstrap = setInterval(() => {
-      if (cancelled || ticks >= 10) {
-        clearInterval(bootstrap);
-        return;
-      }
-      ticks += 1;
-      engine.start();
-    }, 2000);
 
     return () => {
       cancelled = true;
-      clearInterval(bootstrap);
       unlisten?.();
       engine.destroy();
+      syncWindowClosed(stickyId).catch(() => {});
     };
-  }, [ydoc, sticky?.sharing_tier, stickyId]);
+  }, [ydoc, shared, stickyId]);
 
   // Destroy the doc when the window goes away.
   useEffect(() => () => ydoc?.destroy(), [ydoc]);

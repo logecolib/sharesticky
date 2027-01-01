@@ -18,7 +18,7 @@ use std::time::Duration;
 use base64::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::transport::{InboundSink, PeerId, Transport, TransportError};
+use super::transport::{InboundSink, NetEvent, PeerId, Transport, TransportError};
 
 /// How long to wait for the sidecar to bind its endpoint and report `ready`.
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -36,6 +36,8 @@ enum SideCommand {
 enum SideEvent {
     Ready { id: String },
     Frame { peer: String, frame: String },
+    Connected { peer: String },
+    Disconnected { peer: String },
     Log { msg: String },
     Error { msg: String },
 }
@@ -86,9 +88,11 @@ impl IrohSidecarTransport {
                     }
                     Ok(SideEvent::Frame { peer, frame }) => {
                         if let Ok(bytes) = BASE64_STANDARD.decode(frame.as_bytes()) {
-                            sink((PeerId(peer), bytes));
+                            sink(NetEvent::Frame(PeerId(peer), bytes));
                         }
                     }
+                    Ok(SideEvent::Connected { peer }) => sink(NetEvent::Connected(PeerId(peer))),
+                    Ok(SideEvent::Disconnected { peer }) => sink(NetEvent::Disconnected(PeerId(peer))),
                     Ok(SideEvent::Log { msg }) => log::info!("[net] {msg}"),
                     Ok(SideEvent::Error { msg }) => log::warn!("[net] {msg}"),
                     Err(e) => log::warn!("[net] unparseable line: {e}"),

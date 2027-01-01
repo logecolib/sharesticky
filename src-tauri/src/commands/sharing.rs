@@ -8,31 +8,60 @@
 //! received note. Who may sync which note is decided in
 //! [`sync::routing`](crate::sync::routing).
 
+use std::sync::Arc;
+
 use tauri::{Emitter, Manager, State};
 
 use crate::platform::transport::{PeerId, Transport, TransportError};
 use crate::storage::now_millis;
 use crate::storage::repo::{SqliteRepo, Sticky};
 use crate::sync::receive::{receive, Receipt};
+use crate::sync::hub::{SyncHub, Windows};
 use crate::sync::routing::Router;
 
 /// Our dialable endpoint id, to hand to a peer so they can connect back.
 #[tauri::command]
-pub fn sharing_endpoint_id(router: State<'_, Router>) -> String {
+pub fn sharing_endpoint_id(router: State<'_, Arc<Router>>) -> String {
     router.endpoint_id()
 }
 
 /// Join a shared note from a share code: admit the sharer to this note, then
 /// connect to it.
 #[tauri::command]
-pub fn sharing_join(router: State<'_, Router>, peer_id: String, note_id: String) -> Result<(), String> {
+pub fn sharing_join(router: State<'_, Arc<Router>>, peer_id: String, note_id: String) -> Result<(), String> {
     router.join(PeerId(peer_id), &note_id).map_err(|e| e.to_string())
 }
 
-/// Send a note's Yjs sync frame to that note's members.
+/// A sync frame from a shared note's window, for the backend's copy of the
+/// note. The hub passes changes on to the note's peers and saves them.
 #[tauri::command]
-pub fn send_sync_frame(router: State<'_, Router>, note_id: String, frame: Vec<u8>) {
-    router.send(&note_id, &frame);
+pub fn send_sync_frame(
+    hub: State<'_, Arc<SyncHub>>,
+    repo: State<'_, SqliteRepo>,
+    note_id: String,
+    frame: Vec<u8>,
+) -> Result<(), String> {
+    hub.on_window_frame(&*repo, &note_id, &frame)
+}
+
+/// A shared note's window closed; the next one to open gets a full catch-up.
+#[tauri::command]
+pub fn sync_window_closed(hub: State<'_, Arc<SyncHub>>, note_id: String) {
+    hub.window_closed(&note_id);
+}
+
+/// How the hub reaches note windows: Tauri events, which every window hears
+/// and each filters by note id.
+pub struct TauriWindows(pub tauri::AppHandle);
+
+impl Windows for TauriWindows {
+    fn deliver(&self, note_id: &str, frame: &[u8]) {
+        let _ = self.0.emit("sync-frame", serde_json::json!({ "note_id": note_id, "frame": frame }));
+    }
+
+    fn merged(&self, note_id: &str) {
+        let _ = self.0.emit("sticky-doc-merged", serde_json::json!({ "id": note_id }));
+    }
 }
 
 /// Receive a shared note onto this desktop.

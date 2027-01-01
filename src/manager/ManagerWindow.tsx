@@ -9,7 +9,10 @@ import {
   attachedScreens,
   sharingJoin,
   receiveSharedSticky,
+  getStickyDoc,
+  onStickyDocMerged,
 } from "../lib/tauri-bridge";
+import { refreshPreview } from "../lib/shared-sync";
 import type { Sticky, DesktopInfo } from "../lib/tauri-bridge";
 import {
   currentDesktopName,
@@ -136,6 +139,18 @@ function ManagerWindow() {
       }
     })();
   }, [loaded, stickies]);
+
+  // A shared note changed in the background (its window may be closed). The
+  // backend saved the document; rebuild the preview, which it cannot render.
+  useEffect(() => {
+    const unlisten = onStickyDocMerged((id) => {
+      refreshPreview(id, {
+        getDoc: getStickyDoc,
+        saveContent: useStickiesStore.getState().updateStickyContent,
+      }).catch((e) => console.error("refresh preview:", e));
+    });
+    return () => { unlisten.then((fn) => fn()); };
+  }, []);
 
   // Reload when stickies are added or removed elsewhere.
   useEffect(() => {

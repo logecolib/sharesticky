@@ -99,7 +99,17 @@ export async function receiveSharedSticky(id: string): Promise<Sticky> {
   return invoke<Sticky>("receive_shared_sticky", { id });
 }
 
-/** Subscribe to inbound sync frames from peers, routed by note id. */
+/** A shared note's window closed; the next one to open gets a full catch-up. */
+export async function syncWindowClosed(noteId: string): Promise<void> {
+  return invoke("sync_window_closed", { noteId });
+}
+
+/** A peer's change to a shared note was merged and saved in the background. */
+export function onStickyDocMerged(callback: (id: string) => void): Promise<UnlistenFn> {
+  return listen<{ id: string }>("sticky-doc-merged", (event) => callback(event.payload.id));
+}
+
+/** Subscribe to sync frames for note windows, from the backend, by note id. */
 export function onSyncFrame(
   callback: (frame: { noteId: string; frame: Uint8Array }) => void,
 ): Promise<UnlistenFn> {

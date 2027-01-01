@@ -12,6 +12,8 @@
 //! sidecar -> app (stdout):
 //!   {"t":"ready","id":"<hex id>"}       bound; here is our dialable id
 //!   {"t":"frame","peer":"<hex id>","frame":"<base64>"}  inbound frame
+//!   {"t":"connected","peer":"<hex id>"}     a session opened; frames now flow
+//!   {"t":"disconnected","peer":"<hex id>"}  that session ended
 //!   {"t":"log","msg":"..."}  /  {"t":"error","msg":"..."}
 //!
 //! Frames are opaque here; their meaning (which note) is an envelope the app
@@ -31,6 +33,9 @@ use tokio::sync::mpsc;
 /// Application protocol id. Bumped if the on-stream framing ever changes.
 const ALPN: &[u8] = b"sharesticky/sync/0";
 
+/// How long quitting may spend telling peers their sessions are over.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Reject an absurd length prefix rather than allocating on a corrupt/hostile
 /// peer. Notes are tiny; 64 MiB is far above any real Yjs state.
 const MAX_FRAME: usize = 64 * 1024 * 1024;
@@ -48,6 +53,8 @@ enum Command {
 enum Event {
     Ready { id: String },
     Frame { peer: String, frame: String },
+    Connected { peer: String },
+    Disconnected { peer: String },
     Log { msg: String },
     Error { msg: String },
 }
@@ -60,6 +67,8 @@ struct Net {
     events: EventTx,
     /// Per-peer channel into that session's writer task. Present iff connected.
     sessions: Mutex<HashMap<String, mpsc::UnboundedSender<Vec<u8>>>>,
+    /// Peers with a dial in flight.
+    dialing: Mutex<std::collections::HashSet<String>>,
 }
 
 #[tokio::main]
@@ -141,9 +150,16 @@ async fn main() -> Result<()> {
         }
     }
 
-    // stdin closed: the app has gone (or dropped us). Exit now. Waiting for the
-    // writer to drain would hang forever, because the accept loop and session
-    // tasks hold their own `events` senders, so its channel never closes.
+    // stdin closed: the app has gone (or dropped us). Close the endpoint so
+    // peers hear the sessions end now, rather than after an idle timeout - but
+    // never let a slow close keep us alive.
+    if let Some(net) = &net {
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, net.endpoint.close()).await;
+    }
+
+    // Exit now. Waiting for the writer to drain would hang forever, because the
+    // accept loop and session tasks hold their own `events` senders, so its
+    // channel never closes.
     std::process::exit(0)
 }
 
@@ -160,6 +176,7 @@ async fn bind(seed_hex: &str, events: EventTx) -> Result<Arc<Net>> {
         endpoint,
         events,
         sessions: Mutex::new(HashMap::new()),
+        dialing: Mutex::default(),
     }))
 }
 
@@ -180,6 +197,10 @@ impl Net {
         if self.sessions.lock().unwrap().contains_key(&peer) {
             return; // reuse a live session
         }
+        // The app redials on a timer; one attempt in flight per peer is enough.
+        if !self.dialing.lock().unwrap().insert(peer.clone()) {
+            return;
+        }
         let id: EndpointId = match peer.parse() {
             Ok(id) => id,
             Err(e) => {
@@ -191,7 +212,9 @@ impl Net {
         };
         let net = self.clone();
         tokio::spawn(async move {
-            match net.endpoint.connect(id, ALPN).await {
+            let connected = net.endpoint.connect(id, ALPN).await;
+            net.dialing.lock().unwrap().remove(&peer);
+            match connected {
                 Ok(conn) => run_session(net, peer, conn, true).await,
                 Err(e) => {
                     let _ = net.events.send(Event::Log {
@@ -257,7 +280,8 @@ async fn run_session(net: Arc<Net>, peer: String, conn: Connection, initiator: b
 
     // Writer task: drain the per-peer queue, framing each with a u32 length.
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    net.sessions.lock().unwrap().insert(peer.clone(), tx);
+    net.sessions.lock().unwrap().insert(peer.clone(), tx.clone());
+    let _ = net.events.send(Event::Connected { peer: peer.clone() });
     let writer = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             let len = (frame.len() as u32).to_be_bytes();
@@ -291,6 +315,13 @@ async fn run_session(net: Arc<Net>, peer: String, conn: Connection, initiator: b
         });
     }
 
-    net.sessions.lock().unwrap().remove(&peer);
     writer.abort();
+    // Both ends may dial at once, giving two sessions with one peer; the later
+    // one replaced this in the map. Only the current session's end is news.
+    let mut sessions = net.sessions.lock().unwrap();
+    if sessions.get(&peer).is_some_and(|current| current.same_channel(&tx)) {
+        sessions.remove(&peer);
+        drop(sessions);
+        let _ = net.events.send(Event::Disconnected { peer });
+    }
 }

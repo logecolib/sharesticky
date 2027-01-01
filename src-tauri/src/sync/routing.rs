@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::platform::transport::{decode_envelope, encode_envelope, PeerId, Transport, TransportError};
 
-/// Which peers may sync each note. In memory only: like the share code that
-/// creates it, membership does not survive a restart yet.
+/// Which peers may sync each note. Kept in memory here; the sync hub saves each
+/// admission (`note_members`) and restores them at startup.
 #[derive(Debug, Default)]
 pub struct Membership {
     notes: HashMap<String, HashSet<PeerId>>,

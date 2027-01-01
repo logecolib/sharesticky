@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
-use super::database::{apply_migrations, SCHEMA_VERSION};
+use super::database::{apply_migrations, PLUGIN_SCHEMA_VERSION};
+#[cfg(test)]
+use super::database::SCHEMA_VERSION;
 use super::vault::{pragma_passphrase, KEY_LEN};
 
 #[derive(Debug)]
@@ -99,9 +101,14 @@ pub fn import_plaintext(path: &Path, key: &[u8; KEY_LEN]) -> Result<(), MigrateE
             rusqlite::params![enc_path.to_string_lossy(), pass.as_str()],
         )?;
         plain.query_row("SELECT sqlcipher_export('enc')", [], |_| Ok(()))?;
-        // The source already has both migrations applied (old plugin), so stamp
-        // the copy to the current schema version; apply_migrations then no-ops.
-        plain.pragma_update(Some(rusqlite::DatabaseName::Attached("enc")), "user_version", SCHEMA_VERSION)?;
+        // The source has the old plugin's two migrations applied, so stamp the
+        // copy with that version; apply_migrations then runs only what came
+        // later. (Stamping the latest version would skip those for good.)
+        plain.pragma_update(
+            Some(rusqlite::DatabaseName::Attached("enc")),
+            "user_version",
+            PLUGIN_SCHEMA_VERSION,
+        )?;
         plain.execute("DETACH DATABASE enc", [])?;
     } // plain dropped here, so the files are closed before we move them
 
@@ -168,6 +175,25 @@ mod tests {
     }
 
     #[test]
+    fn a_database_from_before_note_members_gains_the_table_and_keeps_its_notes() {
+        let path = temp_db_path();
+        {
+            let conn = open_keyed(&path, &key()).unwrap();
+            conn.execute("DROP TABLE note_members", []).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            conn.execute("INSERT INTO stickies (id) VALUES ('kept')", []).unwrap();
+        }
+
+        let conn = open_keyed(&path, &key()).unwrap();
+
+        conn.execute("INSERT INTO note_members (note_id, peer_id) VALUES ('kept', 'B')", []).unwrap();
+        let n: i64 = conn.query_row("SELECT count(*) FROM stickies WHERE id='kept'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        drop(conn);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn imports_a_plaintext_db_and_the_result_needs_the_key() {
         let path = temp_db_path();
 
@@ -199,6 +225,9 @@ mod tests {
             assert_eq!(content, "secret");
             let ver: i64 = keyed.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
             assert_eq!(ver, SCHEMA_VERSION);
+            // Tables added after the plugin era exist too: the import must not
+            // be stamped past migrations it never ran.
+            keyed.execute("INSERT INTO note_members (note_id, peer_id) VALUES ('a', 'B')", []).unwrap();
         }
 
         // The plaintext backup was kept, not destroyed.

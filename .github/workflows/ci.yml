@@ -82,3 +82,59 @@ jobs:
           name: rust-coverage
           path: lcov.info
           if-no-files-found: ignore
+
+  server:
+    name: Server (tests + coverage)
+    # The server runs on Linux (ADR 0001), and Postgres comes as a service.
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: dev
+          POSTGRES_PASSWORD: dev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dev"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # sqlx::test creates a fresh database per test from this server.
+      DATABASE_URL: postgres://dev:dev@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+
+      - name: Tests
+        run: cargo test --manifest-path server/Cargo.toml
+
+      - name: Warnings are errors
+        run: cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      # main.rs only reads the environment and starts the listener.
+      - name: Coverage
+        run: >
+          cargo llvm-cov --manifest-path server/Cargo.toml
+          --ignore-filename-regex 'main\.rs'
+          --fail-under-lines 90
+          --lcov --output-path server-lcov.info
+
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-coverage
+          path: server-lcov.info
+          if-no-files-found: ignore

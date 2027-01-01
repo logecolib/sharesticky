@@ -6,3 +6,4 @@ src-tauri/target/
 coverage/
 lcov.info
 net-sidecar/target/
+server-lcov.info

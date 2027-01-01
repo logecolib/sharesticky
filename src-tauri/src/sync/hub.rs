@@ -78,6 +78,26 @@ impl SyncHub {
         }
     }
 
+    /// Accept a share code: remember the sharer, let it sync the note, and
+    /// connect to it.
+    pub fn join(&self, repo: &dyn StickyRepo, peer: PeerId, note_id: &str) -> Result<(), String> {
+        repo.remember_member(note_id, &peer.0).map_err(|e| e.to_string())?;
+        self.router.join(peer, note_id).map_err(|e| e.to_string())
+    }
+
+    /// At startup: let everyone each note was shared with sync it again. The
+    /// redial ticker then reconnects them.
+    pub fn restore(&self, repo: &dyn StickyRepo) {
+        match repo.members() {
+            Ok(members) => {
+                for (note_id, peer) in members {
+                    self.router.admit(&note_id, PeerId(peer));
+                }
+            }
+            Err(e) => log::warn!("cannot restore who notes are shared with: {e}"),
+        }
+    }
+
     /// Dial again anyone we share a note with but have no session with, when
     /// their backoff allows (see [`Redial`]). Call it regularly.
     pub fn redial(&self, now: Instant) {
@@ -112,13 +132,20 @@ impl SyncHub {
     }
 
     fn on_peer_frame(&self, repo: &dyn StickyRepo, peer: PeerId, bytes: &[u8]) {
-        let (note_id, frame) = match self.router.accept(&peer, bytes, |note_id| is_shared(repo, note_id)) {
+        let (note_id, frame, admitted) = match self.router.accept(&peer, bytes, |note_id| is_shared(repo, note_id)) {
             Ok(routed) => routed,
             Err(why) => {
                 log::warn!("dropping frame from {peer}: {why:?}");
                 return;
             }
         };
+        // Someone joined with the share code: remember them, so the note
+        // reconnects to them after a restart.
+        if admitted {
+            if let Err(e) = repo.remember_member(&note_id, &peer.0) {
+                log::warn!("cannot remember {peer} for {note_id}: {e}");
+            }
+        }
 
         let mut others = self.peers_of(&note_id);
         others.push(Conn::Window);
@@ -231,7 +258,10 @@ mod tests {
 
     impl Device {
         fn on(net: &FakeNetwork, id: &str) -> Self {
-            let repo = Arc::new(test_repo());
+            Self::with_repo(net, id, Arc::new(test_repo()))
+        }
+
+        fn with_repo(net: &FakeNetwork, id: &str, repo: Arc<SqliteRepo>) -> Self {
             let windows = Arc::new(RecordingWindows::default());
             // The sink needs the hub, and the hub needs the router built from
             // the transport that owns the sink: tie the knot after the fact.
@@ -489,6 +519,96 @@ mod tests {
             b.router.send_to(&PeerId("A".into()), NOTE, &[0x07, 0x01]);
 
             assert!(a.saved_text().contains("intact"));
+        }
+    }
+
+    mod across_restarts {
+        use super::*;
+
+        impl Device {
+            /// The app restarts: same identity and database, fresh memory.
+            fn restart(self, net: &FakeNetwork) -> Device {
+                let id = self.id.clone();
+                let repo = self.repo.clone();
+                drop(self);
+                let fresh = Device::with_repo(net, &id, repo);
+                fresh.hub.restore(&*fresh.repo);
+                fresh
+            }
+        }
+
+        #[test]
+        fn joining_remembers_the_sharer() {
+            let net = FakeNetwork::default();
+            let a = Device::on(&net, "A");
+            let b = Device::on(&net, "B");
+            a.has_shared_note();
+            b.has_shared_note();
+
+            b.hub.join(&*b.repo, PeerId("A".into()), NOTE).unwrap();
+
+            assert_eq!(b.repo.members().unwrap(), [(NOTE.to_string(), "A".to_string())]);
+        }
+
+        #[test]
+        fn the_sharer_remembers_who_joined() {
+            let net = FakeNetwork::default();
+            let a = Device::on(&net, "A");
+            let b = Device::on(&net, "B");
+            a.has_shared_note();
+            b.has_shared_note();
+
+            b.hub.join(&*b.repo, PeerId("A".into()), NOTE).unwrap();
+
+            assert_eq!(a.repo.members().unwrap(), [(NOTE.to_string(), "B".to_string())]);
+        }
+
+        #[test]
+        fn after_a_restart_the_note_catches_up_without_the_code_again() {
+            let net = FakeNetwork::default();
+            let a = Device::on(&net, "A");
+            let b = Device::on(&net, "B");
+            a.has_shared_note();
+            b.has_shared_note();
+            b.hub.join(&*b.repo, PeerId("A".into()), NOTE).unwrap();
+
+            // B's app closes; A keeps writing; B starts again.
+            b.transport.hang_up(&PeerId("A".into()));
+            net.set_offline("B", true);
+            a.type_in_window(1, "while b was closed");
+            net.set_offline("B", false);
+            let b = b.restart(&net);
+
+            b.hub.redial(std::time::Instant::now());
+
+            assert!(b.saved_text().contains("while b was closed"));
+        }
+
+        #[test]
+        fn a_sharer_that_restarted_still_sends_to_who_joined() {
+            let net = FakeNetwork::default();
+            let a = Device::on(&net, "A");
+            let b = Device::on(&net, "B");
+            a.has_shared_note();
+            b.has_shared_note();
+            b.hub.join(&*b.repo, PeerId("A".into()), NOTE).unwrap();
+
+            let a = a.restart(&net);
+            a.hub.redial(std::time::Instant::now());
+            a.type_in_window(1, "after a restarted");
+
+            assert!(b.saved_text().contains("after a restarted"));
+        }
+
+        #[test]
+        fn a_join_that_cannot_be_remembered_is_an_error() {
+            use crate::storage::repo::WritesFail;
+            let net = FakeNetwork::default();
+            let b = Device::on(&net, "B");
+
+            let result = b.hub.join(&WritesFail(test_repo()), PeerId("A".into()), NOTE);
+
+            assert!(result.is_err());
         }
     }
 

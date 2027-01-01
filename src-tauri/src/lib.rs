@@ -107,6 +107,8 @@ pub fn run() {
                     Arc::new(commands::sharing::TauriWindows(app.handle().clone())),
                 ));
                 let _ = hub_cell.set(hub.clone());
+                // Everyone each note was shared with, from before the restart.
+                hub.restore(&*app.state::<SqliteRepo>());
 
                 // Keep sessions with everyone we share a note with: redial
                 // those we lost or never reached, with backoff (sync::redial).

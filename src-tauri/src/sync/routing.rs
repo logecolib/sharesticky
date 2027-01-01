@@ -117,13 +117,23 @@ impl Router {
     }
 
     /// Decide what to do with a frame from `peer`; see [`route_inbound`].
+    /// Also says whether this frame is what admitted the peer to the note.
     pub fn accept(
         &self,
         peer: &PeerId,
         bytes: &[u8],
         note_is_shared: impl Fn(&str) -> bool,
-    ) -> Result<(String, Vec<u8>), Dropped> {
-        route_inbound(&self.membership, peer, bytes, note_is_shared)
+    ) -> Result<(String, Vec<u8>, bool), Dropped> {
+        let was_member = decode_envelope(bytes)
+            .map(|(note_id, _)| self.membership.lock().unwrap().is_member(&note_id, peer))
+            .unwrap_or(true);
+        let (note_id, payload) = route_inbound(&self.membership, peer, bytes, note_is_shared)?;
+        Ok((note_id, payload, !was_member))
+    }
+
+    /// Let `peer` sync `note_id`, e.g. restoring who a note was shared with.
+    pub fn admit(&self, note_id: &str, peer: PeerId) {
+        self.membership.lock().unwrap().admit(note_id, peer);
     }
 
     /// Send one sync frame for `note_id` to one peer. Best-effort, like `send`.

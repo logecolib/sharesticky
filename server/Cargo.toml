@@ -1,0 +1,34 @@
+# The sharing server (ADR 0001): accounts, devices, memberships, invitations.
+# A separate crate with its own Cargo.lock, like net-sidecar; the empty
+# [workspace] keeps it out of any parent workspace.
+[workspace]
+
+[package]
+name = "sharesticky-server"
+version = "0.1.0"
+edition = "2024"
+# Keep in step with the local toolchain; the resolver then picks dependency
+# versions that build on it.
+rust-version = "1.94"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+hmac = "0.12"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "migrate", "chrono", "uuid"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

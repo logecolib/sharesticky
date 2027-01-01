@@ -4,13 +4,16 @@ use axum::{
     Json,
     extract::State,
     http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
+    extract::FromRequestParts,
+    http::request::Parts,
+    response::IntoResponse,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
+pub use crate::error::ApiError;
 use crate::{
     AppState,
     email::Email,
@@ -36,35 +39,6 @@ pub struct StartRequest {
 pub struct VerifyRequest {
     pub email: String,
     pub code: String,
-}
-
-#[derive(Debug)]
-pub enum ApiError {
-    BadRequest(&'static str),
-    Unauthorized,
-    TooManyRequests,
-    EmailUnavailable,
-    Internal,
-}
-
-impl From<sqlx::Error> for ApiError {
-    fn from(e: sqlx::Error) -> Self {
-        tracing::error!("database: {e}");
-        ApiError::Internal
-    }
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let (status, message) = match self {
-            ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
-            ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "not signed in"),
-            ApiError::TooManyRequests => (StatusCode::TOO_MANY_REQUESTS, "too many codes; try again later"),
-            ApiError::EmailUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "email cannot be sent right now"),
-            ApiError::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
-        };
-        (status, Json(json!({ "error": message }))).into_response()
-    }
 }
 
 /// Lower-case, trimmed, and shaped like an address; `None` otherwise.
@@ -207,17 +181,23 @@ pub async fn verify(
 }
 
 /// The signed-in account. Using a session keeps it alive.
-pub async fn me(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<impl IntoResponse, ApiError> {
-    let account = authenticate(&state, &headers).await?;
-    Ok(Json(json!({ "account_id": account.id, "email": account.email })))
+pub async fn me(account: Account) -> impl IntoResponse {
+    Json(json!({ "account_id": account.id, "email": account.email }))
 }
 
+/// The signed-in account. As a handler argument it is checked before the
+/// body is read, so a signed-out request is refused as such.
 pub struct Account {
     pub id: Uuid,
     pub email: String,
+}
+
+impl FromRequestParts<AppState> for Account {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        authenticate(state, &parts.headers).await
+    }
 }
 
 /// The account behind the request's bearer token, if the session is live.

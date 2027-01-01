@@ -71,12 +71,19 @@ A session says who the *person* is. Routing needs to know which *devices* are
 theirs, because sync runs device to device. A device is added to the account by
 signing a challenge:
 
-1. The server issues a nonce.
-2. The app signs `"sharesticky-device-v1" ‖ account_id ‖ nonce` with the device's
-   Ed25519 iroh key. The app already holds the seed, so this needs no sidecar
+1. The server issues a nonce (`POST /v1/devices/challenge`). It's single use,
+   valid for 5 minutes, and bound to the account that asked.
+2. The app signs the UTF-8 text `sharesticky-device-v1\n<account_id>\n<nonce>`
+   with the device's Ed25519 iroh key. The account id is the lowercase
+   hyphenated UUID. The app already holds the seed, so this needs no sidecar
    round trip.
-3. The server verifies the signature against the endpoint id, which *is* the
-   public key, and records `(account, endpoint_id)`.
+3. The app sends `POST /v1/devices {endpoint_id, name, nonce, signature}`. The
+   endpoint id is iroh's 64-hex public key, and the signature is 128 hex
+   characters. The server verifies the signature against the endpoint id,
+   which *is* the public key, and records `(account, endpoint_id)`. Any
+   answer, right or wrong, uses up the challenge.
+4. An endpoint belongs to at most one account. Linking it from another account
+   is refused until the first account removes it.
 
 The server never sees a private key. A peer that connects over iroh is already
 authenticated as that endpoint id by QUIC/TLS. Checking that id against the

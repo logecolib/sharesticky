@@ -103,6 +103,12 @@ pub trait StickyRepo: Send + Sync {
     /// `content` projection as it is. For the sync hub, which holds shared
     /// notes' documents but cannot render the editor's preview.
     fn save_state(&self, id: &str, bytes: &[u8]) -> Result<(), RepoError>;
+
+    /// Remember that `note_id` is shared with `peer_id`. Idempotent.
+    fn remember_member(&self, note_id: &str, peer_id: &str) -> Result<(), RepoError>;
+
+    /// Every remembered (note id, peer id) pair.
+    fn members(&self) -> Result<Vec<(String, String)>, RepoError>;
 }
 
 /// Build the `SET` clause and params for an update from the `Some` fields of a
@@ -250,6 +256,7 @@ impl StickyRepo for SqliteRepo {
     fn delete(&self, id: &str) -> Result<(), RepoError> {
         let conn = self.lock();
         conn.execute("DELETE FROM stickies WHERE id = ?", [id])?;
+        conn.execute("DELETE FROM note_members WHERE note_id = ?", [id])?;
         Ok(())
     }
 
@@ -286,6 +293,22 @@ impl StickyRepo for SqliteRepo {
         )?;
         Ok(())
     }
+
+    fn remember_member(&self, note_id: &str, peer_id: &str) -> Result<(), RepoError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO note_members (note_id, peer_id) VALUES (?, ?)",
+            [note_id, peer_id],
+        )?;
+        Ok(())
+    }
+
+    fn members(&self) -> Result<Vec<(String, String)>, RepoError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT note_id, peer_id FROM note_members")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
 }
 
 /// A keyed, migrated in-memory repository for tests in other modules.
@@ -293,8 +316,7 @@ impl StickyRepo for SqliteRepo {
 pub(crate) fn test_repo() -> SqliteRepo {
     let conn = Connection::open_in_memory().unwrap();
     conn.pragma_update(None, "key", "test-key").unwrap();
-    conn.execute_batch(crate::storage::database::MIGRATION_V1).unwrap();
-    conn.execute_batch(crate::storage::database::MIGRATION_V2).unwrap();
+    crate::storage::database::apply_migrations(&conn).unwrap();
     SqliteRepo::new(conn)
 }
 
@@ -329,6 +351,12 @@ impl StickyRepo for WritesFail {
     fn save_state(&self, _: &str, _: &[u8]) -> Result<(), RepoError> {
         Err(RepoError::Db("disk full".into()))
     }
+    fn remember_member(&self, _: &str, _: &str) -> Result<(), RepoError> {
+        Err(RepoError::Db("disk full".into()))
+    }
+    fn members(&self) -> Result<Vec<(String, String)>, RepoError> {
+        self.0.members()
+    }
 }
 
 #[cfg(test)]
@@ -359,8 +387,7 @@ mod tests {
     fn keyed_repo() -> SqliteRepo {
         let conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "key", "test-key").unwrap();
-        conn.execute_batch(crate::storage::database::MIGRATION_V1).unwrap();
-        conn.execute_batch(crate::storage::database::MIGRATION_V2).unwrap();
+        crate::storage::database::apply_migrations(&conn).unwrap();
         SqliteRepo::new(conn)
     }
 
@@ -472,6 +499,48 @@ mod tests {
         repo.save_state("a", &[9]).unwrap();
 
         assert!(repo.list().unwrap()[0].updated_at > 1000);
+    }
+
+    // Who a note is shared with must survive a restart, or nothing reconnects
+    // until the share code is pasted again.
+    #[test]
+    fn remembers_who_each_note_is_shared_with() {
+        let repo = keyed_repo();
+        repo.create(&sticky("a")).unwrap();
+        repo.create(&sticky("b")).unwrap();
+
+        repo.remember_member("a", "PEER1").unwrap();
+        repo.remember_member("a", "PEER2").unwrap();
+        repo.remember_member("b", "PEER1").unwrap();
+
+        let mut members = repo.members().unwrap();
+        members.sort();
+        assert_eq!(
+            members,
+            [("a".into(), "PEER1".into()), ("a".into(), "PEER2".into()), ("b".into(), "PEER1".into())]
+        );
+    }
+
+    #[test]
+    fn remembering_a_member_twice_keeps_one() {
+        let repo = keyed_repo();
+        repo.create(&sticky("a")).unwrap();
+
+        repo.remember_member("a", "PEER1").unwrap();
+        repo.remember_member("a", "PEER1").unwrap();
+
+        assert_eq!(repo.members().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn deleting_a_note_forgets_who_it_was_shared_with() {
+        let repo = keyed_repo();
+        repo.create(&sticky("a")).unwrap();
+        repo.remember_member("a", "PEER1").unwrap();
+
+        repo.delete("a").unwrap();
+
+        assert!(repo.members().unwrap().is_empty());
     }
 
     #[test]

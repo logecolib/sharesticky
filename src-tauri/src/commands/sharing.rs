@@ -25,15 +25,18 @@ pub fn sharing_endpoint_id(router: State<'_, Arc<Router>>) -> String {
     router.endpoint_id()
 }
 
-/// Join a shared note from a share code: admit the sharer to this note, then
-/// connect to it.
+/// Join a shared note from a share code: remember the sharer, admit it to
+/// this note, then connect to it.
 #[tauri::command]
-pub fn sharing_join(router: State<'_, Arc<Router>>, peer_id: String, note_id: String) -> Result<(), String> {
-    router.join(PeerId(peer_id), &note_id).map_err(|e| e.to_string())
+pub fn sharing_join(
+    hub: State<'_, Arc<SyncHub>>,
+    repo: State<'_, SqliteRepo>,
+    peer_id: String,
+    note_id: String,
+) -> Result<(), String> {
+    hub.join(&*repo, PeerId(peer_id), &note_id)
 }
 
-/// A sync frame from a shared note's window, for the backend's copy of the
-/// note. The hub passes changes on to the note's peers and saves them.
 #[tauri::command]
 pub fn send_sync_frame(
     hub: State<'_, Arc<SyncHub>>,

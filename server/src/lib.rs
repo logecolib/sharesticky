@@ -3,6 +3,8 @@
 
 pub mod auth;
 pub mod clock;
+pub mod devices;
+pub mod error;
 pub mod email;
 pub mod secrets;
 
@@ -10,7 +12,7 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use sqlx::PgPool;
 
@@ -34,5 +36,8 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/auth/start", post(auth::start))
         .route("/v1/auth/verify", post(auth::verify))
         .route("/v1/me", get(auth::me))
+        .route("/v1/devices/challenge", post(devices::challenge))
+        .route("/v1/devices", post(devices::link).get(devices::list))
+        .route("/v1/devices/{id}", delete(devices::remove))
         .with_state(state)
 }

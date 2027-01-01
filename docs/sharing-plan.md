@@ -187,7 +187,7 @@ shares, and the placement and directory work both build on per-note membership.
    Test independent outcomes, duplicate requests, wrong account, email changes,
    expiration, cancellation, blocks, trusted receipt and offline sender recovery.
    Write a short design record (auth provider, hosting, data retention) before
-   the first server code.
+   the first server code: [ADR 0001](adr/0001-sharing-server.md).
 5. **Delivery hardening.** Validate missed notifications, device revocation,
    sidecar recovery and encrypted queued delivery. Measure cost per active device
    and relayed traffic. Keep commercial limits undecided until measured.

@@ -461,6 +461,22 @@ mod tests {
             assert!(a.windows.delivered.lock().unwrap().is_empty());
         }
 
+        // One damaged note must not stop the others syncing.
+        #[test]
+        fn a_note_whose_saved_document_is_damaged_is_skipped_not_fatal() {
+            let net = FakeNetwork::default();
+            let a = Device::on(&net, "A");
+            let b = Device::on(&net, "B");
+            a.has_shared_note();
+            a.repo.save_state(NOTE, &[0xFF, 0xFF, 0xFF]).unwrap();
+
+            b.has_shared_note().join(&a); // A cannot answer for NOTE...
+            b.type_in_window(2, "still typing"); // ...nor take B's edit
+
+            assert!(b.saved_text().contains("still typing"), "B's own copy is unaffected");
+            assert_eq!(a.repo.get_doc(NOTE).unwrap(), Some(vec![0xFF, 0xFF, 0xFF]));
+        }
+
         #[test]
         fn a_garbled_frame_from_a_member_changes_nothing() {
             let net = FakeNetwork::default();

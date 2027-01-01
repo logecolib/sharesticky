@@ -102,7 +102,8 @@ run our own, so a VPS is the right home for the server.
 | DNS, TLS, CDN, DDoS protection | Cloudflare free plan |
 | Website | Cloudflare Pages (free), or static files from the VPS |
 | Bot check on sign-in requests | Cloudflare Turnstile (free) |
-| Receiving mail (support@, hello@) | Cloudflare Email Routing (free), forwarded to an existing inbox |
+| Receiving mail (info@ and others) | Our own mail server (bogota1, Virtualmin), the domain's MX `mail.sharesticky.com` |
+| Sending mail | SMTP2GO, on the root domain (decision 4) |
 | API | Rust (axum + tokio) on the VPS, behind Caddy for TLS |
 | Database | PostgreSQL on the VPS |
 | iroh relay | `iroh-relay` on the same VPS to start, on its own subdomain with Cloudflare's proxy **off** (it carries its own traffic) |
@@ -146,11 +147,27 @@ sending reputation, and Gmail and Outlook are strict with unknown senders. Some
 providers also block outbound mail on new accounts until support unblocks it.
 Sending therefore goes through a transactional provider, under our own domain.
 
-- The server sends through an `EmailSender` trait. The first adapter is one
-  provider's HTTP API; tests use a fake that records messages.
-- The sending subdomain (for example `mail.<domain>`) gets the provider's SPF and
-  DKIM records, plus a DMARC policy on the domain.
-- Receiving is separate: Cloudflare Email Routing, as above.
+- **Provider: SMTP2GO**, decided 2027-01-01 and set up on its free plan: about
+  200 emails a day and 1,000 a month. The quota is shared with the
+  info@sharesticky.com mailbox, which sends through SMTP2GO too.
+  - Moving to a paid plan, or to another provider, changes only the adapter.
+  - Watch usage once invitations go out.
+- **Domain:** sending is on the **root domain**, and `sharesticky.com` is verified
+  in SMTP2GO, with SPF, DKIM and DMARC passing. The app sends from
+  `ShareSticky <noreply@sharesticky.com>`.
+  - `mail.sharesticky.com` is our receiving mail server, not a sending subdomain.
+  - Changes to MX, SPF, DKIM or DMARC are made deliberately, outside app work.
+- **Adapter:** the server sends through an `EmailSender` trait.
+  - The adapter is SMTP2GO's HTTP API, with the key in the
+    `X-Smtp2go-Api-Key` header.
+  - A 200 that reports failed recipients counts as a failure.
+  - The key and email bodies are never logged.
+  - Tests use a fake, and a local stand-in for SMTP2GO.
+- **Receiving** is our own mail server (bogota1), which hosts
+  info@sharesticky.com. We don't use Cloudflare Email Routing.
+- **The server VMs' own system mail** (cron, alerts, unattended upgrades) goes
+  through SMTP2GO's SMTP relay via msmtp, with its own SMTP user. No local mail
+  server runs on those VMs.
 - **Sign-in email** carries the code and nothing else.
 - **Invitation email** carries the sender's display name and email, and an
   install or open link.
@@ -228,14 +245,9 @@ A scheduled Worker (Cron Trigger) does the deleting, and the cleanup has its own
      cheapest plans were listed as unavailable late in the year.
    - Vultr has more regions, which helps place relays near users.
    - Either works; compare current plans for 2 vCPU / 4 GB.
-2. **Email provider.** Recommended: **Resend**. Its free plan (reported 3,000 a
-   month, 100 a day) covers early use, and it has a simple HTTP API. Other
-   options:
-   - **Brevo:** a larger free daily allowance, after account approval.
-   - **Amazon SES:** cheapest at volume, with more setup.
-   - This only changes the `EmailSender` adapter.
-3. **Domain:** the product domain, the sending subdomain, and the API and relay
-   hostnames (for example `api.` and `relay.`).
+2. ~~Email provider~~: decided, SMTP2GO (decision 4).
+3. **Hostnames:** the domain is `sharesticky.com`. Still open are the API and
+   relay hostnames (for example `api.` and `relay1.`/`relay2.`).
 4. **Retention periods** above. They're defaults; nothing depends on the exact
    numbers.
 5. **In-house email codes vs a managed sign-in provider.** This record

@@ -1,7 +1,7 @@
 # ADR 0001: The sharing server
 
 - **Status:** Proposed. The product choices under *Open decisions* need an owner's answer.
-- **Date:** 2027-01-01
+- **Date:** 2027-01-01 (revised the same day: VPS + Rust instead of Workers)
 - **Context issue:** #45. This comes before step 4 of [the sharing plan](../sharing-plan.md).
 
 ## Context
@@ -88,25 +88,56 @@ Removing a device revokes it. Peers stop accepting it when they next refresh
 membership, which they do at startup, on reconnect, and when the server says
 something changed.
 
-### 3. Hosting: Cloudflare Workers + D1, as the plan proposes
+### 3. Hosting: one VPS behind Cloudflare's free tier, built to grow
 
-- The server is one TypeScript API on Workers, with D1 (SQLite) holding directory
-  metadata. Nothing runs when idle, the data fits SQLite, and there's no server
-  to patch.
+The sharing server is light: desktops check in periodically, the records are small,
+and note content never passes through it. The component that needs bandwidth is
+the **iroh relay**. When two desks can't connect directly (corporate firewalls are
+common between coworkers), their encrypted traffic goes through a relay. Today
+the app uses n0's public relays, which are for development and rate-limited. We
+run our own, so a VPS is the right home for the server.
+
+| Piece | Where |
+| --- | --- |
+| DNS, TLS, CDN, DDoS protection | Cloudflare free plan |
+| Website | Cloudflare Pages (free), or static files from the VPS |
+| Bot check on sign-in requests | Cloudflare Turnstile (free) |
+| Receiving mail (support@, hello@) | Cloudflare Email Routing (free), forwarded to an existing inbox |
+| API | Rust (axum + tokio) on the VPS, behind Caddy for TLS |
+| Database | PostgreSQL on the VPS |
+| iroh relay | `iroh-relay` on the same VPS to start, on its own subdomain with Cloudflare's proxy **off** (it carries its own traffic) |
+| Backups | Nightly `pg_dump` to Cloudflare R2 (free tier) plus provider snapshots |
+
+- **Provider:** Hetzner or Vultr; see *Open decisions*. Start with 2 vCPU / 4 GB
+  on shared CPU. This workload needs reliability, bandwidth and backups, not
+  fast cores.
+- **Deployment:** the API ships as one static Rust binary run by systemd, or in
+  containers.
+- **Path to scale, none of it a rewrite:**
+  1. A bigger VPS.
+  2. Managed Postgres, with two or more API instances behind a load balancer.
+     The API keeps all its state in Postgres.
+  3. Relays in more regions, near users. The app is told which relays to use.
 - The app polls for changes at startup, on reconnect, on explicit refresh, and
-  on a slow timer. Persistent push (Durable Objects / WebSockets) waits until we
-  measure that polling is too slow.
+  on a slow timer. Push waits until polling is measured to be too slow.
 - Yjs updates never touch this API.
-- **Cost:** at this scale (a handful of users) it should fit inside the free or
-  entry tiers of Workers, D1 and the email provider. Confirm current pricing
-  before launch and measure cost per active device, as the plan requires.
 
-### 4. Email: one sending provider behind a small interface
+**Why Rust:** one language across the app, the sidecar and the server. The
+device-signature check (decision 2) uses the same Ed25519 types the app already
+has, and shared request/response types can live in a small crate both sides use.
 
-Sign-in codes and invitations go through an `EmailSender` interface. The provider
-is an open decision, below. The server's tests use a fake sender that records
-messages.
+### 4. Email: send through a transactional provider; never self-host sending
 
+Sign-in only works if the code lands in the inbox. A new VPS address has no
+sending reputation, and Gmail and Outlook are strict with unknown senders. Some
+providers also block outbound mail on new accounts until support unblocks it.
+Sending therefore goes through a transactional provider, under our own domain.
+
+- The server sends through an `EmailSender` trait. The first adapter is one
+  provider's HTTP API; tests use a fake that records messages.
+- The sending subdomain (for example `mail.<domain>`) gets the provider's SPF and
+  DKIM records, plus a DMARC policy on the domain.
+- Receiving is separate: Cloudflare Email Routing, as above.
 - **Sign-in email** carries the code and nothing else.
 - **Invitation email** carries the sender's display name and email, and an
   install or open link.
@@ -150,20 +181,25 @@ A scheduled Worker (Cron Trigger) does the deleting, and the cleanup has its own
 
 ### 7. Tests and coverage from the first commit
 
-- The code lives in `server/` with its own `package.json`, tested with Vitest on
-  Cloudflare's Workers pool. Tests run inside the real Workers runtime, against a
-  local D1, with the email sender faked.
-- Code follows the app's rule: test first, behaviour named in plain language,
-  one assertion per idea.
-- A new CI job, **Server (tests + coverage)**, runs on every PR and gates line
-  coverage at **90%**. It starts high because everything is new. The app's Rust
+- The server is a Rust crate in `server/`, separate from the app. Like the
+  sidecar, it has its own `Cargo.lock` and none of the Windows dependencies.
+  Types both sides need go in a small shared crate.
+- **Test first.** Behaviour is named in plain language, as in the app.
+  Handlers are tested through the HTTP layer against a real Postgres: `sqlx::test`
+  gives each test a fresh database with migrations applied. Email is a fake
+  `EmailSender`, and the clock is injected so expiry rules are testable.
+- A new CI job, **Server (tests + coverage)**, runs on `ubuntu-latest` with a
+  Postgres service container. It runs `cargo test`, `clippy -D warnings`, and
+  `cargo llvm-cov` with a **90% line gate** from the first commit. The app's
   gate stays at 65%.
-- Migrations are plain SQL files, applied in tests the same way as in production.
-- Secrets (email API key, token pepper) live in Worker secrets, never in the repo.
+- Migrations are plain SQL files (`sqlx migrate`), applied in tests the same way
+  as in production.
+- Secrets (email API key, token pepper, database URL) live in the server's
+  environment, never in the repo.
 
 ## Consequences
 
-- **Costs:** a server to run, and a sign-in to build and keep secure. The parts
+- **Costs:** a VPS to run and keep patched, backups to check, and a sign-in to build and keep secure. The parts
   that need care are code guessing, enumeration and token theft. The rules above
   are the minimum; the server's first PR includes tests for each one.
 - **Gains:** sharing by email as the product needs, per-device authorization that
@@ -174,17 +210,20 @@ A scheduled Worker (Cron Trigger) does the deleting, and the cleanup has its own
 
 ## Open decisions (owner)
 
-1. **Email provider.**
-   - Recommended: **Resend** or **Postmark**. They're quick to set up and known
-     for good delivery of transactional mail.
-   - **Amazon SES** is cheapest at volume, but needs an AWS account and some
-     sandbox paperwork.
-   - This changes only the `EmailSender` adapter.
-2. **Cloudflare account and domain.** Whose account the Worker and D1 live in,
-   and the sending domain (for example `mail.<your domain>`). It needs SPF/DKIM
-   records.
-3. **Retention periods** above. They're defaults and could be shorter; nothing
-   depends on the exact numbers.
-4. **In-house email codes vs a managed sign-in provider.** This record recommends
-   in-house. Choosing managed (e.g. Clerk, Auth0, Supabase Auth) changes decision
-   1 only.
+1. **VPS provider: Hetzner or Vultr.**
+   - Hetzner is usually cheaper. It raised cloud prices in 2026, and some of its
+     cheapest plans were listed as unavailable late in the year.
+   - Vultr has more regions, which helps place relays near users.
+   - Either works; compare current plans for 2 vCPU / 4 GB.
+2. **Email provider.** Recommended: **Resend**. Its free plan (reported 3,000 a
+   month, 100 a day) covers early use, and it has a simple HTTP API. Other
+   options:
+   - **Brevo:** a larger free daily allowance, after account approval.
+   - **Amazon SES:** cheapest at volume, with more setup.
+   - This only changes the `EmailSender` adapter.
+3. **Domain:** the product domain, the sending subdomain, and the API and relay
+   hostnames (for example `api.` and `relay.`).
+4. **Retention periods** above. They're defaults; nothing depends on the exact
+   numbers.
+5. **In-house email codes vs a managed sign-in provider.** This record
+   recommends in-house; a managed provider would change decision 1 only.

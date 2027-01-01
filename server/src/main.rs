@@ -3,29 +3,15 @@
 //! - `DATABASE_URL`          Postgres connection string
 //! - `SHARESTICKY_PEPPER`    secret for code hashes, at least 32 characters
 //! - `SHARESTICKY_BIND`      listen address (default `127.0.0.1:8080`)
-//! - `SHARESTICKY_EMAIL`     `log` prints emails instead of sending them;
-//!   development only, as there is no provider adapter yet
+//! - `SHARESTICKY_EMAIL`     `smtp2go` to send, or `log` to print emails
+//!   instead (development only)
+//! - `SMTP2GO_API_KEY`       send-only SMTP2GO API key (with `smtp2go`)
+//! - `SHARESTICKY_EMAIL_FROM` From address (default `ShareSticky <noreply@sharesticky.com>`)
 
 use std::{net::SocketAddr, sync::Arc};
 
-use async_trait::async_trait;
-use sharesticky_server::{
-    AppState, app,
-    clock::SystemClock,
-    email::{Email, EmailError, EmailSender},
-};
+use sharesticky_server::{AppState, app, clock::SystemClock, email};
 use sqlx::postgres::PgPoolOptions;
-
-/// Development stand-in: writes emails, codes included, to the log.
-struct LogEmail;
-
-#[async_trait]
-impl EmailSender for LogEmail {
-    async fn send(&self, email: Email) -> Result<(), EmailError> {
-        tracing::warn!(to = %email.to, subject = %email.subject, text = %email.text, "email (not sent: log mode)");
-        Ok(())
-    }
-}
 
 fn required(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set"))
@@ -42,10 +28,7 @@ async fn main() {
 
     let pepper = required("SHARESTICKY_PEPPER");
     assert!(pepper.len() >= 32, "SHARESTICKY_PEPPER must be at least 32 characters");
-    let email: Arc<dyn EmailSender> = match std::env::var("SHARESTICKY_EMAIL").as_deref() {
-        Ok("log") => Arc::new(LogEmail),
-        _ => panic!("no email provider adapter yet; set SHARESTICKY_EMAIL=log for development"),
-    };
+    let email = email::from_env(|name| std::env::var(name).ok()).unwrap_or_else(|e| panic!("{e}"));
     let bind: SocketAddr = std::env::var("SHARESTICKY_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
         .parse()

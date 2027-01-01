@@ -7,3 +7,6 @@ coverage/
 lcov.info
 net-sidecar/target/
 server-lcov.info
+
+# Local secrets
+.env

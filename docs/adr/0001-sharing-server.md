@@ -108,7 +108,20 @@ run our own, so a VPS is the right home for the server.
 | iroh relay | `iroh-relay` on the same VPS to start, on its own subdomain with Cloudflare's proxy **off** (it carries its own traffic) |
 | Backups | Nightly `pg_dump` to Cloudflare R2 (free tier) plus provider snapshots |
 
-- **Provider:** Hetzner or Vultr; see *Open decisions*. Start with 2 vCPU / 4 GB
+- **First deployment: a home server.** Until there are paying users, the
+  server runs in an Ubuntu VM under Hyper-V on an always-on home machine with
+  two fixed IPs from two ISPs.
+  - The API is published through a Cloudflare Tunnel, which opens no inbound
+    port and hides the home IPs.
+  - The relay is exposed directly on both IPs (`relay1.`, `relay2.`), and the
+    app is given both, so either ISP can fail.
+  - The VM sits on its own network segment, with automatic start and a UPS, and
+    backups go off-site nightly.
+  - The same setup script builds a VPS later, so moving means: run the script,
+    restore the latest backup, and repoint DNS.
+  - We move before outside users depend on it, or when relay traffic strains the
+    home upload.
+- **Later provider:** Hetzner or Vultr; see *Open decisions*. Start with 2 vCPU / 4 GB
   on shared CPU. This workload needs reliability, bandwidth and backups, not
   fast cores.
 - **Deployment:** the API ships as one static Rust binary run by systemd, or in

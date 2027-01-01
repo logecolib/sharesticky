@@ -107,6 +107,14 @@ pub fn run() {
                     Arc::new(commands::sharing::TauriWindows(app.handle().clone())),
                 ));
                 let _ = hub_cell.set(hub.clone());
+
+                // Keep sessions with everyone we share a note with: redial
+                // those we lost or never reached, with backoff (sync::redial).
+                let ticker_hub = hub.clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    ticker_hub.redial(std::time::Instant::now());
+                });
                 app.manage(router);
                 app.manage(hub);
             }

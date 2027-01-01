@@ -43,6 +43,12 @@ impl Membership {
             .unwrap_or_default()
     }
 
+    /// Everyone who may sync any note, once each.
+    pub fn peers(&self) -> Vec<PeerId> {
+        let all: HashSet<&PeerId> = self.notes.values().flatten().collect();
+        all.into_iter().cloned().collect()
+    }
+
     /// The notes `peer` may sync, in no particular order.
     pub fn notes_of(&self, peer: &PeerId) -> Vec<String> {
         self.notes
@@ -133,6 +139,16 @@ impl Router {
     /// The notes `peer` may sync.
     pub fn notes_of(&self, peer: &PeerId) -> Vec<String> {
         self.membership.lock().unwrap().notes_of(peer)
+    }
+
+    /// Everyone we share any note with.
+    pub fn peers(&self) -> Vec<PeerId> {
+        self.membership.lock().unwrap().peers()
+    }
+
+    /// Connect (again) to a peer we share notes with.
+    pub fn dial(&self, peer: &PeerId) -> Result<(), TransportError> {
+        self.transport.dial(peer)
     }
 }
 
@@ -288,6 +304,19 @@ mod tests {
 
         assert_eq!(notes, ["x", "y"]);
         assert!(m.notes_of(&PeerId("nobody".into())).is_empty());
+    }
+
+    #[test]
+    fn lists_everyone_who_shares_a_note_once() {
+        let mut m = Membership::default();
+        m.admit("x", PeerId("B".into()));
+        m.admit("y", PeerId("B".into()));
+        m.admit("y", PeerId("C".into()));
+
+        let mut peers = m.peers();
+        peers.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(peers, [PeerId("B".into()), PeerId("C".into())]);
     }
 
     #[test]
@@ -474,11 +503,15 @@ mod tests {
             b.router.join(a.id.clone(), "X").unwrap();
             c.router.join(a.id.clone(), "Y").unwrap();
 
-            // Dialing is asynchronous: keep announcing and editing until both
-            // edits have landed, the way the sync handshake re-announces.
+            // Dialing is asynchronous: keep dialling, announcing and editing
+            // until both edits have landed.
             let deadline = Instant::now() + Duration::from_secs(60);
             while !(b.has("X", b"edit-X") && c.has("Y", b"edit-Y")) {
                 assert!(Instant::now() < deadline, "edits did not arrive within 60s");
+                // A sidecar is not discoverable for a few seconds after it
+                // starts, so a first dial can fail; redial as the app does.
+                let _ = b.router.dial(&a.id);
+                let _ = c.router.dial(&a.id);
                 broadcast(&b.router, "X", b"step1-from-B");
                 broadcast(&c.router, "Y", b"step1-from-C");
                 // C also tries to write into X, which it was never given.

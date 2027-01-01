@@ -67,6 +67,8 @@ struct Net {
     events: EventTx,
     /// Per-peer channel into that session's writer task. Present iff connected.
     sessions: Mutex<HashMap<String, mpsc::UnboundedSender<Vec<u8>>>>,
+    /// Peers with a dial in flight.
+    dialing: Mutex<std::collections::HashSet<String>>,
 }
 
 #[tokio::main]
@@ -174,6 +176,7 @@ async fn bind(seed_hex: &str, events: EventTx) -> Result<Arc<Net>> {
         endpoint,
         events,
         sessions: Mutex::new(HashMap::new()),
+        dialing: Mutex::default(),
     }))
 }
 
@@ -194,6 +197,10 @@ impl Net {
         if self.sessions.lock().unwrap().contains_key(&peer) {
             return; // reuse a live session
         }
+        // The app redials on a timer; one attempt in flight per peer is enough.
+        if !self.dialing.lock().unwrap().insert(peer.clone()) {
+            return;
+        }
         let id: EndpointId = match peer.parse() {
             Ok(id) => id,
             Err(e) => {
@@ -205,7 +212,9 @@ impl Net {
         };
         let net = self.clone();
         tokio::spawn(async move {
-            match net.endpoint.connect(id, ALPN).await {
+            let connected = net.endpoint.connect(id, ALPN).await;
+            net.dialing.lock().unwrap().remove(&peer);
+            match connected {
                 Ok(conn) => run_session(net, peer, conn, true).await,
                 Err(e) => {
                     let _ = net.events.send(Event::Log {
@@ -271,7 +280,7 @@ async fn run_session(net: Arc<Net>, peer: String, conn: Connection, initiator: b
 
     // Writer task: drain the per-peer queue, framing each with a u32 length.
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    net.sessions.lock().unwrap().insert(peer.clone(), tx);
+    net.sessions.lock().unwrap().insert(peer.clone(), tx.clone());
     let _ = net.events.send(Event::Connected { peer: peer.clone() });
     let writer = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
@@ -306,7 +315,13 @@ async fn run_session(net: Arc<Net>, peer: String, conn: Connection, initiator: b
         });
     }
 
-    net.sessions.lock().unwrap().remove(&peer);
     writer.abort();
-    let _ = net.events.send(Event::Disconnected { peer });
+    // Both ends may dial at once, giving two sessions with one peer; the later
+    // one replaced this in the map. Only the current session's end is news.
+    let mut sessions = net.sessions.lock().unwrap();
+    if sessions.get(&peer).is_some_and(|current| current.same_channel(&tx)) {
+        sessions.remove(&peer);
+        drop(sessions);
+        let _ = net.events.send(Event::Disconnected { peer });
+    }
 }

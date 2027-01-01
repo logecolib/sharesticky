@@ -17,7 +17,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use std::time::Instant;
+
 use super::note_doc::{Conn, NoteDoc, Outbound};
+use super::redial::Redial;
 use super::routing::Router;
 use crate::platform::transport::{NetEvent, PeerId};
 use crate::storage::repo::StickyRepo;
@@ -36,11 +39,12 @@ pub struct SyncHub {
     router: Arc<Router>,
     windows: Arc<dyn Windows>,
     docs: Mutex<HashMap<String, NoteDoc>>,
+    redial: Mutex<Redial>,
 }
 
 impl SyncHub {
     pub fn new(router: Arc<Router>, windows: Arc<dyn Windows>) -> Self {
-        Self { router, windows, docs: Mutex::new(HashMap::new()) }
+        Self { router, windows, docs: Mutex::new(HashMap::new()), redial: Mutex::default() }
     }
 
     /// Handle something the network told us.
@@ -50,6 +54,7 @@ impl SyncHub {
             // Frames sent before a session existed were dropped, so a new
             // session starts with a catch-up on every note this peer shares.
             NetEvent::Connected(peer) => {
+                self.redial.lock().unwrap().connected(&peer);
                 for note_id in self.router.notes_of(&peer) {
                     let greeting = self.with_doc(repo, &note_id, |doc| {
                         doc.forget(&Conn::Peer(peer.clone()));
@@ -62,12 +67,27 @@ impl SyncHub {
                 }
             }
             NetEvent::Disconnected(peer) => {
+                self.redial.lock().unwrap().disconnected(&peer);
                 let mut docs = self.docs.lock().unwrap();
                 for note_id in self.router.notes_of(&peer) {
                     if let Some(doc) = docs.get_mut(&note_id) {
                         doc.forget(&Conn::Peer(peer.clone()));
                     }
                 }
+            }
+        }
+    }
+
+    /// Dial again anyone we share a note with but have no session with, when
+    /// their backoff allows (see [`Redial`]). Call it regularly.
+    pub fn redial(&self, now: Instant) {
+        let wanted = self.router.peers();
+        let due = self.redial.lock().unwrap().due(&wanted, now);
+        // The lock is released first: a dial can report a session at once,
+        // which comes straight back into the hub.
+        for peer in due {
+            if let Err(e) = self.router.dial(&peer) {
+                log::info!("redial {peer}: {e}");
             }
         }
     }
@@ -346,6 +366,53 @@ mod tests {
         }
 
         #[test]
+        fn a_dropped_session_is_redialled_and_caught_up() {
+            let net = FakeNetwork::default();
+            let a = Device::on(&net, "A");
+            let b = Device::on(&net, "B");
+            a.has_shared_note();
+            b.has_shared_note().join(&a);
+            b.transport.hang_up(&PeerId("A".into()));
+            net.set_offline("B", true);
+            a.type_in_window(1, "while b was away");
+            net.set_offline("B", false);
+
+            b.hub.redial(std::time::Instant::now());
+
+            assert!(b.saved_text().contains("while b was away"));
+        }
+
+        #[test]
+        fn a_failed_dial_is_tried_again_later() {
+            let net = FakeNetwork::default();
+            let a = Device::on(&net, "A");
+            let b = Device::on(&net, "B");
+            a.has_shared_note();
+            a.type_in_window(1, "waiting");
+            net.set_offline("A", true); // not reachable yet
+            b.has_shared_note().join(&a);
+            let t0 = std::time::Instant::now();
+            net.set_offline("A", false);
+
+            b.hub.redial(t0);
+
+            assert!(b.saved_text().contains("waiting"));
+        }
+
+        #[test]
+        fn a_live_session_is_not_redialled() {
+            let net = FakeNetwork::default();
+            let a = Device::on(&net, "A");
+            let b = Device::on(&net, "B");
+            a.has_shared_note();
+            b.has_shared_note().join(&a);
+
+            b.hub.redial(std::time::Instant::now());
+
+            assert_eq!(b.transport.dialed(), [PeerId("A".into())], "only the join dialled");
+        }
+
+        #[test]
         fn three_devices_all_get_an_edit_and_it_stops_there() {
             let net = FakeNetwork::default();
             let a = Device::on(&net, "A");
@@ -520,6 +587,102 @@ mod tests {
             let result = a.hub.on_window_frame(&failing, NOTE, &edit(1, "lost"));
 
             assert!(result.is_err());
+        }
+    }
+
+    /// The same hub over two real sidecars and the real network. Ignored in
+    /// the normal suite; run with:
+    /// `cargo test --lib real_sidecars -- --ignored --nocapture`
+    mod real_sidecars {
+        use super::*;
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant};
+
+        use crate::platform::iroh_sidecar::IrohSidecarTransport;
+
+        fn sidecar_exe() -> PathBuf {
+            if let Ok(p) = std::env::var("SHARESTICKY_SIDECAR") {
+                return PathBuf::from(p);
+            }
+            let exe = std::env::current_exe().unwrap();
+            exe.parent().unwrap().parent().unwrap().join("sharesticky-net.exe")
+        }
+
+        struct RealDevice {
+            hub: Arc<SyncHub>,
+            router: Arc<Router>,
+            repo: Arc<SqliteRepo>,
+            windows: Arc<RecordingWindows>,
+        }
+
+        impl RealDevice {
+            fn spawn() -> Self {
+                let repo = Arc::new(test_repo());
+                repo.create(&shared_note()).unwrap();
+                let windows = Arc::new(RecordingWindows::default());
+                let cell: Arc<OnceLock<Arc<SyncHub>>> = Arc::new(OnceLock::new());
+                let (sink_cell, sink_repo) = (cell.clone(), repo.clone());
+                let sink: InboundSink = Arc::new(move |event| {
+                    if let Some(hub) = sink_cell.get() {
+                        hub.on_net(&*sink_repo, event);
+                    }
+                });
+                let seed: [u8; 32] = rand::random();
+                let transport = IrohSidecarTransport::spawn(&sidecar_exe(), &seed, sink).expect("sidecar");
+                let router = Arc::new(Router::new(Arc::new(transport), Arc::new(Mutex::new(Membership::default()))));
+                let hub = Arc::new(SyncHub::new(router.clone(), windows.clone()));
+                let _ = cell.set(hub.clone());
+                // As the app does: redial lost or unreached peers.
+                let ticker = hub.clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(Duration::from_millis(500));
+                    ticker.redial(Instant::now());
+                });
+                Self { hub, router, repo, windows }
+            }
+
+            fn saved_text(&self) -> String {
+                let bytes = self.repo.get_doc(NOTE).unwrap().unwrap_or_default();
+                NoteDoc::from_state(&bytes).unwrap().text()
+            }
+
+            fn wait_for_text(&self, needle: &str, timeout: Duration) -> bool {
+                let deadline = Instant::now() + timeout;
+                while Instant::now() < deadline {
+                    if self.saved_text().contains(needle) {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                false
+            }
+        }
+
+        #[test]
+        #[ignore = "real network probe; run with --ignored --nocapture"]
+        fn a_closed_note_is_caught_up_and_kept_live_over_real_sidecars() {
+            let _ = env_logger::builder().is_test(true).filter_level(log::LevelFilter::Info).try_init();
+            let started = Instant::now();
+            let a = RealDevice::spawn();
+            let b = RealDevice::spawn();
+
+            // A wrote before B joined; B has no window open at any point.
+            a.hub.on_window_frame(&*a.repo, NOTE, &edit(1, "written before joining")).unwrap();
+            b.router.join(PeerId(a.router.endpoint_id()), NOTE).unwrap();
+            assert!(
+                b.wait_for_text("written before joining", Duration::from_secs(30)),
+                "B never caught up; B saved: {:?}",
+                b.saved_text()
+            );
+            println!("catch-up after {:?}", started.elapsed());
+
+            // A live edit afterwards also lands, and flows back the other way.
+            a.hub.on_window_frame(&*a.repo, NOTE, &edit(3, "live edit")).unwrap();
+            assert!(b.wait_for_text("live edit", Duration::from_secs(10)), "live edit never arrived");
+            b.hub.on_window_frame(&*b.repo, NOTE, &edit(2, "reply from b")).unwrap();
+            assert!(a.wait_for_text("reply from b", Duration::from_secs(10)), "reply never arrived");
+            assert!(!b.windows.merged.lock().unwrap().is_empty());
+            println!("done after {:?}", started.elapsed());
         }
     }
 }

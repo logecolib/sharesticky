@@ -84,6 +84,9 @@ impl EmailSender for Smtp2Go {
         if failed > 0 {
             return Err(EmailError(format!("SMTP2GO did not send: {}", failures(&body))));
         }
+        // The id finds the message in SMTP2GO's activity log; nothing else
+        // about the email is logged.
+        tracing::info!(email_id = body["data"]["email_id"].as_str().unwrap_or("?"), "SMTP2GO accepted the email");
         Ok(())
     }
 }
